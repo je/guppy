@@ -2,13 +2,18 @@
   import { onMount } from 'svelte';
   import Icon from '$lib/Icon.svelte';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
-  import { getMediaRoot, fetchMovieDetails, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
+  import { getMediaRoot, splitTagsList, fetchMovieDetails, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
 
   export let movie;
   export let onDrive = true;
   export let onBack;
   export let onPersonClick;
+  export let onFilterCatalog = null;
   export let onSaveTags;
+  export let onProbeQuality = null;
+  let probeNotes = {};
+  let probingQuality = false;
+  let probeStatusNote = '';
   export let onSaveEpisodes;
   export let onWatchStatus;
   export let onDelete;
@@ -61,7 +66,19 @@
     confirmDelete = false;
   }
 
-  $: activeTagSet = new Set(draftTags.split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+  $: activeTagSet = new Set(splitTagsList(draftTags).map(s => s.toLowerCase()));
+  $: combinedTmdbTags = (() => {
+    const map = new Map();
+    for (const t of [...splitTagsList(movie?.tmdb_keywords), ...suggestedTags]) {
+      const k = t.toLowerCase();
+      if (!map.has(k)) map.set(k, { name: t, kind: 'tmdb' });
+    }
+    for (const t of splitTagsList(movie?.imdb_keywords)) {
+      const k = t.toLowerCase();
+      if (!map.has(k)) map.set(k, { name: t, kind: 'extended' });
+    }
+    return [...map.values()];
+  })();
 
   $: largePoster = movie.poster_url
     ? movie.poster_url.replace('/w300/', '/w500/').replace('/w185/', '/w500/')
@@ -307,6 +324,39 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
           {/if}
         </button>
+      {/if}
+
+      {#if onProbeQuality && movie.folder_name && onDrive && movie.status !== 'wanted' && (movie.media_type || 'movie') === 'movie'}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={probingQuality}
+          on:click={async () => {
+            if (probingQuality) return;
+            probingQuality = true;
+            try {
+              const res = await onProbeQuality(movie);
+              probeStatusNote = res?.renameSkippedExists
+                ? `Skipped: folder "${res.candidateFolder}" already exists`
+                : res?.quality
+                  ? `Probed: ${res.quality}${res.width && res.height ? ` (${res.width}×${res.height})` : ''}`
+                  : 'Could not read video dimensions';
+              setTimeout(() => { probeStatusNote = ''; }, 4000);
+            } catch (err) {
+              probeStatusNote = `Probe failed: ${String(err?.message || err)}`;
+              setTimeout(() => { probeStatusNote = ''; }, 4000);
+            } finally {
+              probingQuality = false;
+            }
+          }}
+          title="Probe video resolution from file"
+          aria-label="Probe video resolution"
+        >
+          <svg class:spin={probingQuality} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><polyline points="15 9 18 9 18 12"/><polyline points="9 15 6 15 6 12"/><line x1="18" y1="9" x2="14" y2="13"/><line x1="6" y1="15" x2="10" y2="11"/></svg>
+        </button>
+      {/if}
+      {#if probeStatusNote}
+        <span class="mono" style="font-size: 0.78rem; color: #2b7a3d;">{probeStatusNote}</span>
       {/if}
 
       {#if movie.imdb_id}
@@ -657,26 +707,33 @@
 
       <form class="tax-form" on:submit|preventDefault={saveTaxonomy}>
         <h3>Tags & Clips</h3>
-        <label>
-          <span>Tags</span>
-          <input type="text" placeholder="noir, space opera, adult" bind:value={draftTags} />
-        </label>
 
-        {#if suggestedTags.length > 0}
+        {#if combinedTmdbTags.length > 0}
           <div class="suggest-row">
-            <span class="tax-label">TMDb:</span>
-            {#each suggestedTags as tag}
+            {#each combinedTmdbTags as tagObj}
+              {@const isUsed = activeTagSet.has(tagObj.name.toLowerCase())}
               <button
                 type="button"
                 class="tax-pill suggest-pill"
-                class:active-pill={activeTagSet.has(tag)}
-                on:click={() => toggleSuggestedTag(tag)}
+                class:active-pill={isUsed}
+                style={isUsed
+                  ? 'color: #111; border: 1px solid #111; background: #f0eee4;'
+                  : tagObj.kind === 'extended'
+                    ? 'color: #7a7568; border: 1px dashed #9e998b;'
+                    : 'color: #7a7568; border: 1px solid #c8c4b8;'}
+                on:click={() => toggleSuggestedTag(tagObj.name)}
+                title={isUsed ? 'Included in your personal tags (click to remove)' : tagObj.kind === 'extended' ? 'Extended keyword (click to add to personal tags)' : 'TMDb keyword (click to add to personal tags)'}
               >
-                {activeTagSet.has(tag) ? '✓ ' : ''}{tag}
+                {isUsed ? '✓ ' : ''}{tagObj.name}
               </button>
             {/each}
           </div>
         {/if}
+
+        <label>
+          <span>Tags</span>
+          <input type="text" placeholder="noir, space opera, adult" bind:value={draftTags} />
+        </label>
 
         <label>
           <span>Clips</span>

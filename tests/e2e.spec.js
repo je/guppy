@@ -115,6 +115,15 @@ function setupMockBackend(page) {
             : activity;
           return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: selected }) });
         }
+        if (sql.includes('SELECT id FROM wishlist_videos WHERE LOWER(title)')) {
+          const [title, year] = body.params || [];
+          const selected = rows.filter(row =>
+            row.title?.toLowerCase() === String(title || '').toLowerCase() &&
+            (!Number(year) || Number(row.year) === Number(year)) &&
+            (row.media_type || 'movie') === 'movie'
+          ).map(row => ({ id: row.id }));
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: selected }) });
+        }
         if (sql.includes('watch_status FROM wishlist_videos')) {
           const folderName = (body.params || [])[0];
           const row = rows.find(entry => entry.folder_name === folderName);
@@ -151,9 +160,9 @@ function setupMockBackend(page) {
           });
         }
         if (sql.startsWith('UPDATE wishlist_videos SET folder_name=')) {
-          const [folder_name, title, year, imdb_id, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_id, imdb_id_source, oldFolderName] = params;
+          const [folder_name, title, year, imdb_id, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_keywords, tmdb_id, imdb_id_source, oldFolderName] = params;
           rows = rows.map(row => row.folder_name === oldFolderName
-            ? { ...row, folder_name, title, year: Number(year), imdb_id, imdb_id_source, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_id }
+            ? { ...row, folder_name, title, year: Number(year), imdb_id, imdb_id_source, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_keywords, tmdb_id }
             : row);
         } else if (sql.includes('DELETE FROM wishlist_videos')) {
           rows = rows.filter(r => r.folder_name !== params.at(0));
@@ -199,6 +208,8 @@ test('Catalog filters, tabs, layout modes, sort dropdown, watch status, and tag 
   const { install, pageErrors, getRows } = setupMockBackend(page);
   await install();
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
 
   // Filter: combined title + year range + multi-tag AND
   const filterInput = page.getByPlaceholder('Filter title, director, cast, tags, clips…');
@@ -221,9 +232,9 @@ test('Catalog filters, tabs, layout modes, sort dropdown, watch status, and tag 
   await page.getByRole('button', { name: 'Posters view' }).click();
   await page.getByRole('button', { name: 'Cards view' }).click();
 
-  await page.getByLabel('Sort catalog').selectOption('title');
-  await page.getByLabel('Sort catalog').selectOption('year_desc');
-  await page.getByLabel('Sort catalog').selectOption('shuffle');
+  await page.getByRole('button', { name: 'Sort by availability' }).click();
+  await page.getByRole('button', { name: 'Sort by release date' }).click();
+  await page.getByRole('button', { name: 'Sort by shuffle' }).click();
 
   // Watch status & Tag editor on Star Crash
   const starCard = page.locator('article', { hasText: 'Star Crash' });
@@ -248,9 +259,11 @@ test('Audit unmatched cards remain inside the three-column grid', async ({ page 
   for (const row of getRows()) row.imdb_id = '';
   await page.setViewportSize({ width: 1500, height: 900 });
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
 
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
-  await page.getByRole('button', { name: /Unmatched/ }).click();
+  await page.getByRole('button', { name: /IMDb/ }).click();
 
   const grid = page.locator('.grid-3').first();
   await expect(grid.locator(':scope > article.catalog-entry')).toHaveCount(3);
@@ -272,6 +285,8 @@ test('Undo remains available from Recent Activity', async ({ page }) => {
   const { install, pageErrors, getRows } = setupMockBackend(page);
   await install();
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
 
   const starCard = page.locator('article', { hasText: 'Star Crash' });
   await starCard.getByRole('button', { name: 'Mark Seen and Liked' }).click();
@@ -291,6 +306,7 @@ test('Movie & TV season detail views, header status filters, and Remove confirma
   const { install, pageErrors } = setupMockBackend(page);
   await install();
   await page.goto('/');
+  await page.getByRole('link', { name: '3 Listed' }).click();
 
   // Open TV Season detail page & go back
   await page.getByRole('button', { name: /Happy Days/i }).click();
@@ -303,9 +319,9 @@ test('Movie & TV season detail views, header status filters, and Remove confirma
   await page.getByRole('button', { name: /← Back/i }).click();
 
   // Header status filter buttons
-  await page.getByRole('button', { name: '2 Liked' }).click();
+  await page.getByRole('link', { name: '2 Liked' }).click();
   await expect(page.getByText('Miroir')).toBeVisible();
-  await page.getByRole('button', { name: '3 Listed' }).click();
+  await page.getByRole('link', { name: '3 Listed' }).click();
 
   // Remove -> Delete? confirmation
   const miroCard = page.locator('article', { hasText: 'Miroir' });
@@ -321,6 +337,8 @@ test('Universal Search displays results and Return to Catalog works without erro
   const { install, pageErrors } = setupMockBackend(page);
   await install();
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
 
   const searchBox = page.getByLabel('Universal search');
   await searchBox.fill('Miroir');
@@ -337,19 +355,154 @@ test('Audit / Import view renders Add Titles, Rescan Library, Catalog Health, an
   const { install, pageErrors } = setupMockBackend(page);
   await install();
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
 
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
   await expect(page.getByRole('button', { name: 'Add Titles' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Rescan Library' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Library', exact: true })).toBeVisible();
   // File Library and Import Folder use distinct icons
-  const fileLibSvg = await page.getByRole('button', { name: 'File Library' }).locator('svg').innerHTML();
+  const fileLibSvg = await page.getByRole('button', { name: 'Audit', exact: true }).locator('svg').innerHTML();
   const importFolderSvg = await page.getByRole('button', { name: 'Import Folder' }).locator('svg').innerHTML();
   expect(fileLibSvg).not.toBe(importFolderSvg);
   await expect(page.getByRole('heading', { name: /Recent Activity/i })).toBeVisible();
 
+  await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /Statistics/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Directors$/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Years/i })).toBeVisible();
+  await page.getByRole('button', { name: /1947/ }).click();
+  await expect(page.locator('input.search-input')).toHaveValue('(1947)');
+  await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
+
   await page.getByRole('button', { name: 'Add Titles' }).click();
   await expect(page.locator('textarea').first()).toBeVisible();
 
+  await page.locator('header').getByRole('button', { name: 'Help' }).click();
+  await expect(page.getByRole('heading', { name: /Guppy Help & Reference/i })).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
+});
+
+test('Bulk import supports repeated removals and performs lightweight lookups', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+  let movieSearches = 0;
+  let bulkCandidateDetails = 0;
+  await page.route(/themoviedb\.org/, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/search/movie')) {
+      movieSearches++;
+      const title = url.searchParams.get('query') || '';
+      const year = url.searchParams.get('primary_release_year') || '2000';
+      await new Promise(resolve => setTimeout(resolve, 80));
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [{
+            id: 1000 + Number(title.match(/(\d+)$/)?.[1] || 0),
+            title,
+            release_date: `${year}-01-01`,
+            poster_path: '',
+            adult: false
+          }]
+        })
+      });
+    }
+    const movieId = Number(url.pathname.match(/\/3\/movie\/(\d+)(?:\/|$)/)?.[1]);
+    if (movieId >= 1001 && movieId <= 1010) bulkCandidateDetails++;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ results: [] }) });
+  });
+
+  await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
+  await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
+  await expect(page.getByRole('button', { name: 'Library', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Add Titles' }).click();
+  const searchCountBefore = movieSearches;
+  const detailCountBefore = bulkCandidateDetails;
+  const bulkTitles = Array.from({ length: 10 }, (_, index) =>
+    `Import Film ${index + 1} (${2000 + index})`
+  );
+  await page.locator('.bulk-box textarea').fill(bulkTitles.join('\n'));
+  await page.getByRole('button', { name: 'Lookup All' }).click();
+
+  const rows = page.locator('.bulk-box .bulk-row');
+  await expect(rows).toHaveCount(10);
+  await expect(rows.first().getByText('Searching TMDb…')).toBeVisible();
+  await rows.first().getByRole('button', { name: 'Remove row' }).click();
+  await expect(rows).toHaveCount(9);
+  await expect(page.locator('.bulk-box select')).toHaveCount(9);
+  expect(movieSearches - searchCountBefore).toBeLessThanOrEqual(20);
+  expect(bulkCandidateDetails).toBe(detailCountBefore);
+
+  for (let remaining = 8; remaining >= 0; remaining--) {
+    await page.locator('.bulk-box button[aria-label="Remove row"]').first().click();
+    await expect(rows).toHaveCount(remaining);
+  }
+  expect(pageErrors).toEqual([]);
+});
+
+test('Bulk import lets each row update status or import independently', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, getExecuteCalls, pageErrors } = setupMockBackend(page);
+  await install();
+  await page.route(/themoviedb\.org/, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/search/movie')) {
+      const title = url.searchParams.get('query') || '';
+      const year = url.searchParams.get('primary_release_year') || '2000';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [{
+            id: title === 'Miroir' ? 12345 : 99001,
+            title,
+            release_date: `${year}-01-01`,
+            poster_path: '',
+            adult: false
+          }]
+        })
+      });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({}) });
+  });
+
+  await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
+  await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
+  await page.getByRole('button', { name: 'Add Titles' }).click();
+  await page.locator('.bulk-box textarea').fill('Miroir (1947)\nFresh Batch Film (2024)');
+  await page.getByRole('button', { name: 'Lookup All' }).click();
+
+  const miroir = page.locator('.bulk-box .bulk-row').filter({ hasText: 'Already Logged' });
+  const fresh = page.locator('.bulk-box .bulk-row').filter({ hasText: 'Fresh Batch Film' });
+  await expect(miroir).toHaveCount(1);
+  await expect(fresh).toHaveCount(1);
+  await expect(page.getByRole('button', { name: /Add \d+ Matched to Not Available/ })).toHaveCount(0);
+
+  await miroir.getByRole('button', { name: 'Mark Seen and Disliked' }).click();
+  await miroir.getByRole('button', { name: 'Save Status' }).click();
+  await expect(miroir).toHaveCount(0);
+  await expect(page.locator('.bulk-box textarea')).toHaveValue('Fresh Batch Film (2024)');
+  expect(getExecuteCalls().some(call =>
+    call.sql.includes('UPDATE wishlist_videos SET watch_status = ? WHERE folder_name = ?') &&
+    call.params[0] === 'disliked' &&
+    call.params[1] === 'Miroir (1947)'
+  )).toBe(true);
+
+  await fresh.getByRole('button', { name: 'Import Fresh Batch Film' }).click();
+  await expect(fresh).toHaveCount(0);
+  await expect(page.locator('.bulk-box textarea')).toHaveValue('');
+  expect(getExecuteCalls().some(call =>
+    call.sql.includes('INSERT INTO wishlist_videos') &&
+    call.params.includes('Fresh Batch Film')
+  )).toBe(true);
   expect(pageErrors).toEqual([]);
 });
 
@@ -409,8 +562,10 @@ test('Re-matching Cannon Fodder attaches IMDb link automatically in Audit view',
   });
 
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
-  await page.getByRole('button', { name: /Unmatched \(1\)/ }).click();
+  await page.getByRole('button', { name: /IMDb 1/ }).click();
 
   const firstCard = page.locator('article.catalog-entry').filter({ hasText: 'Cannon Fodder' }).first();
   await firstCard.hover();
@@ -423,12 +578,12 @@ test('Re-matching Cannon Fodder attaches IMDb link automatically in Audit view',
   await expect(candidate).toBeVisible();
   await candidate.click();
 
-  await expect(page.getByRole('button', { name: /Unmatched \(0\)/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /IMDb 0/ })).toBeVisible();
   expect(getRows()[0].imdb_id).toBe('tt37545848');
   const updateCall = getExecuteCalls().find(call => call.sql.startsWith('UPDATE wishlist_videos SET folder_name='));
   expect(updateCall?.params[3]).toBe('tt37545848');
   expect(updateCall?.params.at(-1)).toBe('1971 - Cannon Fodder [1080p]');
-  expect(updateCall?.params[12]).toBe('imdb-suggestion');
+  expect(updateCall?.params.at(-2)).toBe('imdb-suggestion');
   const metadataActivityCalls = getExecuteCalls().filter(call =>
     call.sql.includes('INSERT INTO activity_log') && call.params[0] === 'Updated Metadata'
   );
@@ -486,8 +641,10 @@ test('Unmatched metadata lookup reports unavailable IMDb services instead of a n
   });
 
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
-  await page.getByRole('button', { name: /Unmatched \(1\)/ }).click();
+  await page.getByRole('button', { name: /IMDb 1/ }).click();
   const card = page.locator('article.catalog-entry').filter({ hasText: 'Cannon Fodder' }).first();
   await card.hover();
   await card.getByRole('button', { name: 'Lookup' }).click();
@@ -496,7 +653,7 @@ test('Unmatched metadata lookup reports unavailable IMDb services instead of a n
   await page.locator('.candidate-row').first().click();
 
   await expect(page.getByRole('alert').filter({ hasText: 'IMDb lookup failed' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Unmatched \(1\)/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /IMDb 1/ })).toBeVisible();
   expect(getRows()[0].imdb_id).toBe('');
 });
 
@@ -513,6 +670,8 @@ test('Connection refresh disables and animates the refresh control while checkin
   });
 
   await page.goto('/');
+  const listedBtn = page.locator('.status-filter-link').first();
+  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
   await expect(page.getByText(/Connected to/)).toBeVisible();
   await page.getByRole('button', { name: 'Recheck' }).click();
   const refreshing = page.getByRole('button', { name: 'Refreshing connection' });

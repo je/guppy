@@ -13,6 +13,10 @@
   export let onDelete;
   export let onPersonClick;
   export let onSaveTags;
+  export let onProbeQuality = null;
+  let probeNotes = {};
+  let probingQuality = false;
+  let probeStatusNote = '';
   export let onWatchStatus;
   export let onOpenMovie;
   export let typeFilter = 'all';
@@ -80,7 +84,9 @@
     });
 
     if (requiredTags.length > 0) {
-      const itemTags = String(item.tags || '')
+      const itemTags = [item.tags, item.tmdb_keywords, item.imdb_keywords, item.genres]
+        .filter(Boolean)
+        .join(',')
         .toLowerCase()
         .split(',')
         .map(s => s.trim())
@@ -88,35 +94,62 @@
       if (!requiredTags.every(req => itemTags.includes(req))) return false;
     }
 
-    // 2. Extract year range: (1970-1980) or 1972-1973 (also supports en-dash)
+    // 2. Extract year range (1970-1980) / 1972-1973 or single parenthesized year (1971)
     let yearMin = null;
     let yearMax = null;
-    remaining = remaining.replace(/\(?\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b\)?/g, (_, y1, y2) => {
+    remaining = remaining.replace(/\(\s*((?:19|20)\d{2})(?:\s*[-–]\s*((?:19|20)\d{2}))?\s*\)/g, (_, y1, y2) => {
       const a = Number(y1);
-      const b = Number(y2);
+      const b = y2 ? Number(y2) : a;
       yearMin = Math.min(a, b);
       yearMax = Math.max(a, b);
       return ' ';
     });
+    if (yearMin === null) {
+      remaining = remaining.replace(/\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b/g, (_, y1, y2) => {
+        const a = Number(y1);
+        const b = Number(y2);
+        yearMin = Math.min(a, b);
+        yearMax = Math.max(a, b);
+        return ' ';
+      });
+    }
 
     if (yearMin !== null && yearMax !== null) {
       const y = Number(item.year) || 0;
       if (!y || y < yearMin || y > yearMax) return false;
     }
 
-    // 3. Match any remaining text query across standard fields
+    // 3. Remaining text: if year/range or [keywords] are present, match title only; otherwise match title OR person (title, director, cast_list)
     const textQuery = remaining.replace(/\s+/g, ' ').trim();
     if (!textQuery) return true;
+
+    const hasStructuredConstraint = requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
+    if (hasStructuredConstraint) {
+      return fuzzyTextIncludes(item.title, textQuery);
+    }
 
     return [
       item.title,
       item.director,
-      item.cast_list,
-      item.tags,
-      item.clips,
-      item.episodes_json,
-      String(item.year)
+      item.cast_list
     ].some(v => fuzzyTextIncludes(v, textQuery));
+  }
+
+  $: activeFilterTags = (() => {
+    const out = [];
+    String(searchFilter || '').replace(/\[([^\]]+)\]/g, (_, inner) => {
+      inner.split(',').map(s => s.trim()).filter(Boolean).forEach(t => out.push(t));
+      return '';
+    });
+    return out;
+  })();
+
+  function removeFilterTag(tagToRemove) {
+    const lowerTarget = String(tagToRemove || '').toLowerCase();
+    const remainingTags = activeFilterTags.filter(t => t.toLowerCase() !== lowerTarget);
+    const stripped = String(searchFilter || '').replace(/\[([^\]]+)\]/g, ' ').replace(/\s+/g, ' ').trim();
+    const nextBracket = remainingTags.length > 0 ? `[${remainingTags.join(', ')}]` : '';
+    searchFilter = [stripped, nextBracket].filter(Boolean).join(' ');
   }
 
   $: filtered = databaseEntries.filter(item =>
@@ -125,7 +158,7 @@
 
   $: sortedEntries = [...filtered].sort((a, b) => {
     if (sortBy === 'shuffle') {
-      return seededWeight(a.folder_name || a.title, shuffleSeed) - seededWeight(b.folder_name || b.title, shuffleSeed);
+      return seededWeight(String(a.id ?? a.folder_name ?? a.title), shuffleSeed) - seededWeight(String(b.id ?? b.folder_name ?? b.title), shuffleSeed);
     }
     if (sortBy === 'title') {
       return (a.title || a.folder_name || '').localeCompare(b.title || b.folder_name || '');
@@ -136,7 +169,10 @@
     if (sortBy === 'year_asc') {
       return (Number(a.year) || 9999) - (Number(b.year) || 9999) || (a.title || '').localeCompare(b.title || '');
     }
-    return 0; // 'recent' keeps database order
+    const ca = String(a.collected_at || '');
+    const cb = String(b.collected_at || '');
+    if (ca !== cb) return cb.localeCompare(ca);
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
   });
 </script>
 
@@ -202,20 +238,65 @@
         </button>
       </div>
 
-      <select class="sort-select" bind:value={sortBy} on:change={() => { if (sortBy === 'shuffle') shuffleSeed = Math.random(); }} aria-label="Sort catalog">
-        <option value="shuffle">Shuffle</option>
-        <option value="recent">Added</option>
-        <option value="title">Title A–Z</option>
-        <option value="year_desc">Year ↓</option>
-        <option value="year_asc">Year ↑</option>
-      </select>
+      <div class="filter-tabs sort-tabs" role="group" aria-label="Sort catalog">
+        <button
+          type="button"
+          class:active={sortBy === 'shuffle'}
+          on:click={() => { sortBy = 'shuffle'; shuffleSeed = Math.random(); }}
+          title="Shuffle order"
+          aria-label="Sort by shuffle"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+        </button>
+        <button
+          type="button"
+          class:active={sortBy === 'recent'}
+          on:click={() => sortBy = 'recent'}
+          title="Availability (recently added to library)"
+          aria-label="Sort by availability"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        </button>
+        <button
+          type="button"
+          class:active={sortBy === 'year_desc'}
+          on:click={() => sortBy = 'year_desc'}
+          title="Release date (recently released)"
+          aria-label="Sort by release date"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        </button>
+      </div>
 
       <input type="text" class="search-input" placeholder="Filter title, director, cast, tags, clips…" bind:value={searchFilter} on:click={() => { if (searchFilter) searchFilter = ''; }} />
     </div>
   </div>
 
+  {#if activeFilterTags.length > 0}
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px;">
+      <span class="muted" style="font-size: 0.8rem;">Active tags:</span>
+      {#each activeFilterTags as tag}
+        <button
+          type="button"
+          class="tax-pill"
+          style="cursor: pointer;"
+          on:click={() => removeFilterTag(tag)}
+          title="Remove tag filter {tag}"
+        >{tag} ×</button>
+      {/each}
+      {#if activeFilterTags.length > 1}
+        <button
+          type="button"
+          class="btn-text"
+          style="font-size: 0.78rem;"
+          on:click={() => { searchFilter = String(searchFilter || '').replace(/\[([^\]]+)\]/g, ' ').replace(/\s+/g, ' ').trim(); }}
+        >Clear tags</button>
+      {/if}
+    </div>
+  {/if}
+
   <div class:grid-3={layoutMode === 'cards' || layoutMode === 'compact'} class:poster-wall={layoutMode === 'posters'}>
-    {#each displayedEntries as item (item.folder_name)}
+    {#each displayedEntries as item (item.id ?? item.folder_name)}
       <LoggedCard
         {item}
         layout={layoutMode}
@@ -225,8 +306,27 @@
         onWikiLookup={(t, y, d) => onWikiLookup?.(`db:${item.folder_name}`, t, y, d)}
         onSelect={(m) => onSelect(item.folder_name, m)}
         onDelete={() => onDelete(item.folder_name)}
+        statusNote={Reflect.get(probeNotes, item.folder_name) || ''}
+        onProbeQuality={onProbeQuality ? async (entry) => {
+          try {
+            const res = await onProbeQuality(entry);
+            const msg = res?.renameSkippedExists
+              ? `Skipped: folder "${res.candidateFolder}" already exists`
+              : res?.quality
+                ? `Probed: ${res.quality}${res.width && res.height ? ` (${res.width}×${res.height})` : ''}`
+                : 'Could not read video dimensions';
+            probeNotes = { ...probeNotes, [entry.folder_name]: msg };
+            setTimeout(() => {
+              const next = { ...probeNotes };
+              delete next[entry.folder_name];
+              probeNotes = next;
+            }, 4000);
+          } catch (err) {
+            probeNotes = { ...probeNotes, [entry.folder_name]: `Probe failed: ${String(err?.message || err)}` };
+          }
+        } : null}
         {onPersonClick}
-        onTagClick={(t) => searchFilter = t}
+        onTagClick={(t) => searchFilter = `[${t}]`}
         {onSaveTags}
         {onWatchStatus}
         {onOpenMovie}

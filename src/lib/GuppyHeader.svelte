@@ -13,6 +13,7 @@
   export let likedCount = 0;
   export let hatedCount = 0;
   export let showBulkForm = false;
+  export let showHelp = false;
   export let importQueue = [];
   export let activeAuditHealthFilter = '';
   export let personQuery = '';
@@ -24,24 +25,17 @@
   export let onAdultMousedown;
   export let onAdultMouseup;
   export let onAdultMouseleave;
+  export let onCatalogAuditToggle = () => {};
   export let onWatchFilter;
   export let onFileLibrary;
+  export let onStatistics = () => {};
   export let onPickImport;
   export let onToggleBulk;
+  export let onToggleHelp = () => {};
   export let onUniversalSearch;
 </script>
 
 <div class="conn-bar g-st-6a0b66" style="display: flex; align-items: center; gap: 8px; padding: 4px 0; margin-bottom: 0; width: 100%;">
-  {#if viewMode === 'collection' && !isRemote}
-    <button type="button" class="icon-btn" on:click={onSwitchAudit} title="Switch to Audit & Import" aria-label="Switch to Audit and Import">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
-    </button>
-  {:else}
-    <button type="button" class="icon-btn" on:click={onReturnCatalog} title="Return to Catalog" aria-label="Return to Catalog">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>
-    </button>
-  {/if}
-
   <span style="display: inline-flex; align-items: center; gap: 5px;">
     {#if connStatus.mode === 'remote'}
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Client"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -70,34 +64,45 @@
 </div>
 
 <header class="app-header" style="padding-top: 8px;">
-  <div class="header-left">
-    <button type="button" class="adult-toggle" class:adult-active={!isRemote && showAdultOnly} style={isRemote ? 'cursor: default;' : ''} on:mousedown={isRemote ? null : onAdultMousedown} on:mouseup={isRemote ? null : onAdultMouseup} on:mouseleave={isRemote ? null : onAdultMouseleave} aria-label="Catalog mode">
-      <svg width="18" height="18" viewBox="0 0 18 18">
-        {#if viewMode === 'collection' && watchFilter === 'unseen'}
-          <circle cx="9" cy="9" r="4.25" fill="#fffff8" stroke="#111" stroke-width="1.5" />
-        {:else if viewMode === 'collection' && watchFilter === 'liked'}<circle cx="9" cy="9" r="5" fill="#2b7a3d" />
-        {:else if viewMode === 'collection' && watchFilter === 'unfinished'}<circle cx="9" cy="9" r="5" fill="#8a8578" />
-        {:else if viewMode === 'collection' && watchFilter === 'disliked'}<circle cx="9" cy="9" r="5" fill="#9e2a2b" />
-        {:else}<circle cx="9" cy="9" r="5" fill="currentColor" />{/if}
-        {#if !isRemote && showAdultOnly && adultProgress === 0}<circle cx="9" cy="9" r="7.5" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.55" />{/if}
-        {#if !isRemote && adultProgress > 0}<circle cx="9" cy="9" r="7.5" fill="none" stroke="#111" stroke-width="1.5" stroke-dasharray="47.1" stroke-dashoffset={47.1 - adultProgress * 47.1} transform="rotate(-90 9 9)" />{/if}
-      </svg>
-    </button>
+  {#if !(viewMode === 'collection' && isRemote)}
+  <div class="header-left" style="margin: 0; padding: 0;">
+    {#if viewMode === 'collection'}
+      <button
+        type="button"
+        class="icon-btn"
+        style="width: 16px; height: 24px; padding: 0; margin: 0; justify-content: flex-start;"
+        on:click={onSwitchAudit}
+        title="Switch to Audit & Import"
+        aria-label="Switch to Audit and Import"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="icon-btn"
+        style="width: 16px; height: 24px; padding: 0; margin: 0; justify-content: flex-start;"
+        on:click={onReturnCatalog}
+        title="Return to Catalog"
+        aria-label="Return to Catalog"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>
+      </button>
+    {/if}
   </div>
+  {/if}
 
   <div class="header-mid">
     {#if viewMode !== 'split'}
-      <h2 class="watch-status-bar g-st-1c244e">
-        <button type="button" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'all'} on:click={() => onWatchFilter('all')}>{listedCount} Listed</button><span class="sep">,</span>
-        <button type="button" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'unseen'} on:click={() => onWatchFilter('unseen')}>{unwatchedCount} Unwatched</button><span class="sep">,</span>
-        <button type="button" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'unfinished'} on:click={() => onWatchFilter('unfinished')}>{unfinishedCount} Unfinished</button><span class="sep">,</span>
-        <button type="button" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'liked'} on:click={() => onWatchFilter('liked')}>{likedCount} Liked</button><span class="sep">, and</span>
-        <button type="button" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'disliked'} on:click={() => onWatchFilter('disliked')}>{hatedCount} Hated</button>
-      </h2>
+      <h2 class="watch-status-bar g-st-1c244e" style="display: inline; gap: 0; color: #111;"><a href="#listed" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'all'} style="color: #111; font-weight: {viewMode === 'collection' && watchFilter === 'all' ? 800 : 400};" on:click|preventDefault={() => onWatchFilter('all')}>{listedCount} Listed</a>, <a href="#unwatched" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'unseen'} style="color: #111; font-weight: {viewMode === 'collection' && watchFilter === 'unseen' ? 800 : 400};" on:click|preventDefault={() => onWatchFilter('unseen')}>{unwatchedCount} Unwatched</a>, <a href="#unfinished" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'unfinished'} style="color: #111; font-weight: {viewMode === 'collection' && watchFilter === 'unfinished' ? 800 : 400};" on:click|preventDefault={() => onWatchFilter('unfinished')}>{unfinishedCount} Unfinished</a>, <a href="#liked" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'liked'} style="color: #111; font-weight: {viewMode === 'collection' && watchFilter === 'liked' ? 800 : 400};" on:click|preventDefault={() => onWatchFilter('liked')}>{likedCount} Liked</a>, and <a href="#hated" class="status-filter-link" class:active={viewMode === 'collection' && watchFilter === 'disliked'} style="color: #111; font-weight: {viewMode === 'collection' && watchFilter === 'disliked' ? 800 : 400};" on:click|preventDefault={() => onWatchFilter('disliked')}>{hatedCount} Hated</a></h2>
     {:else if viewMode === 'split' && !isRemote}
-      <button type="button" class="{!showBulkForm && importQueue.length === 0 && !activeAuditHealthFilter ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onFileLibrary}>
+      <button type="button" class="{!showBulkForm && !showHelp && importQueue.length === 0 && !activeAuditHealthFilter ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onFileLibrary}>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>
-        <span>File Library</span>
+        <span>Audit</span>
+      </button>
+      <button type="button" class="{!showBulkForm && importQueue.length === 0 && activeAuditHealthFilter === 'stats' ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onStatistics}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <span>Statistics</span>
       </button>
       <button type="button" class="{importQueue.length > 0 ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onPickImport}>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
@@ -106,6 +111,10 @@
       <button type="button" class="{showBulkForm ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onToggleBulk}>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span>Add Titles</span>
+      </button>
+      <button type="button" class="{showHelp ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onToggleHelp}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        <span>Help</span>
       </button>
     {/if}
   </div>

@@ -11,8 +11,9 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./jsconfig.json --watch",
     "tauri": "tauri",
-    "test": "node --test tests/*.test.js",
-    "test:e2e": "playwright test"
+    "test": "node --test tests/*.test.js && playwright test",
+    "test:e2e": "playwright test",
+    "test:unit": "node --test tests/*.test.js"
   },
   "license": "MIT",
   "dependencies": {

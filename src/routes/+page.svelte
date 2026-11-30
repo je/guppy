@@ -5,13 +5,14 @@
   import MovieCard from '$lib/MovieCard.svelte';
   import CollectionView from '$lib/CollectionView.svelte';
   import AuditorView from '$lib/AuditorView.svelte';
+  import HelpView from '$lib/HelpView.svelte';
   import PersonView from '$lib/PersonView.svelte';
   import MovieDetailView from '$lib/MovieDetailView.svelte';
   import SearchResultsView from '$lib/SearchResultsView.svelte';
   import GuppyHeader from '$lib/GuppyHeader.svelte';
   import { discoverImportFolder } from '$lib/importDiscovery.js';
   import { scanLibrary } from '$lib/libraryScan.js';
-  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies } from '$lib/guppyStore.js';
+  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies } from '$lib/guppyStore.js';
 
   let viewMode = 'collection';
   let prevViewMode = 'collection';
@@ -87,6 +88,7 @@
   }
   let personQuery = '';
   let showBulkForm = false;
+  let showHelp = false;
   let auditResetNonce = 0;
   let openMetafilesNonce = 0;
   let activeAuditHealthFilter = '';
@@ -94,6 +96,7 @@
   let isRemote = true;
   let adultHoldRaf = null;
   let adultProgress = 0;
+  let adultHoldTriggered = false;
   let universalResults = null;
   let loadingUniversal = false;
   let viewHistory = [];
@@ -115,14 +118,16 @@
   }
 
   function startAdultHold() {
-    if (isRemote) {
-      showAdultOnly = false;
+    adultHoldTriggered = false;
+    if (isRemote || viewMode !== 'collection') {
+      if (isRemote) showAdultOnly = false;
       adultProgress = 0;
       return;
     }
     if (showAdultOnly) {
       showAdultOnly = false;
       adultProgress = 0;
+      adultHoldTriggered = true;
       return;
     }
     if (adultHoldRaf) cancelAnimationFrame(adultHoldRaf);
@@ -130,9 +135,10 @@
 
     const tick = (now) => {
       const elapsed = now - startTime;
-      adultProgress = Math.min(1, elapsed / 5000);
+      adultProgress = Math.min(1, elapsed / 4000);
       if (adultProgress >= 1) {
         showAdultOnly = true;
+        adultHoldTriggered = true;
         adultProgress = 0;
         adultHoldRaf = null;
       } else {
@@ -140,6 +146,22 @@
       }
     };
     adultHoldRaf = requestAnimationFrame(tick);
+  }
+
+  function handleCatalogAuditToggle() {
+    if (adultHoldTriggered) {
+      adultHoldTriggered = false;
+      return;
+    }
+    if (viewMode === 'collection') {
+      if (!isRemote) {
+        viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; viewMode = 'split';
+      }
+    } else {
+      viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false;
+      watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = '';
+      viewMode = 'collection';
+    }
   }
 
   function cancelAdultHold() {
@@ -202,7 +224,9 @@
         videoExts: VIDEO_EXTS,
         inferMetadata,
         inferFolder,
-        parseLooseTvFilename
+        parseLooseTvFilename,
+        probePath: probeVideoPath,
+        mergeSourceWithResolution
       });
       const { items } = result;
       inputs = result.inputs;
@@ -212,12 +236,14 @@
       viewMode = 'split';
 
       for (let i = 0; i < items.length; i += 3) {
-        await Promise.all(items.slice(i, i + 3).map(item => handleLookup(item.key)));
+        await Promise.all(items.slice(i, i + 3).map(item =>
+          handleLookup(item.key, '', '', '', '', 8, true)
+        ));
       }
     } catch (err) { statusMsg = `Import error: ${err}`; }
   }
 
-  async function handleLookup(key, t = '', y = '', d = '', mediaOverride = '', limit = 8) {
+  async function handleLookup(key, t = '', y = '', d = '', mediaOverride = '', limit = 8, lightweight = false) {
     const cur = Reflect.get(inputs, key);
     const dbItem = key.startsWith('db:')
       ? databaseEntries.find(item => `db:${item.folder_name}` === key)
@@ -257,8 +283,8 @@
         return;
       }
       const res = isTv
-        ? await searchTmdbTv(title, year)
-        : await searchTmdb(title, year, director, limit);
+        ? await searchTmdbTv(title, year, { includeSeasonDetails: !lightweight })
+        : await searchTmdb(title, year, director, limit, { includeEnrichment: !lightweight });
       searchResults = { ...searchResults, [key]: res };
       if (res.length === 0) statusMsg = `No ${isTv ? 'TV' : 'movie'} matches found. Check the title/year and try again.`;
     } catch (err) { statusMsg = `Lookup failed: ${err}`; }
@@ -324,7 +350,30 @@
       return;
     }
 
-    inputs = { ...inputs, [key]: { ...movie, year: movie.year || cur.year || '', quality: cur.quality || '' } };
+    let selectedMovie = movie;
+    if (movie.metadata_pending) {
+      loadingLookup = { ...loadingLookup, [key]: true };
+      try {
+        selectedMovie = { ...movie, ...await fetchEnrichedMovie(movie), metadata_pending: false };
+        const nextErrors = { ...saveErrors };
+        delete nextErrors[key];
+        saveErrors = nextErrors;
+      } catch (err) {
+        selectedMovie = { ...movie, metadata_pending: false };
+        saveErrors = { ...saveErrors, [key]: `Metadata enrichment failed: ${String(err?.message || err)}` };
+      } finally {
+        loadingLookup = { ...loadingLookup, [key]: false };
+      }
+    }
+
+    inputs = {
+      ...inputs,
+      [key]: {
+        ...selectedMovie,
+        year: selectedMovie.year || cur.year || '',
+        quality: cur.quality || ''
+      }
+    };
     const next = { ...searchResults };
     Reflect.deleteProperty(next, key);
     searchResults = next;
@@ -401,11 +450,11 @@
     }
   }
 
-  async function handleDelete(folderName) {
+  async function handleDelete(folderName, targetId = null) {
     try {
       const isOnDisk = diskFolders.includes(folderName);
-      const targetItem = databaseEntries.find(e => e.folder_name === folderName);
-      const activityId = await removeMovieFromLibrary(folderName, isOnDisk);
+      const targetItem = (targetId != null ? databaseEntries.find(e => e.id === targetId) : null) || databaseEntries.find(e => e.folder_name === folderName);
+      const activityId = await removeMovieFromLibrary(folderName, isOnDisk, targetId);
       await runAudit();
       offerUndo(activityId, `Removed "${targetItem?.title || folderName}".`);
     } catch (err) {
@@ -549,10 +598,32 @@
     }
   }
 
-  let watchFilter = 'all'; // 'all' | 'unseen' | 'liked' | 'disliked' | 'unfinished'
+  let watchFilter = 'unseen'; // 'all' | 'unseen' | 'liked' | 'disliked' | 'unfinished'
   let catalogTypeFilter = 'all';
   let catalogCollectionFilter = 'collected';
   let catalogSearchFilter = '';
+  function applyCatalogFilter(q, appendTag = false) {
+    const nextRaw = String(q || '').trim();
+    if (appendTag && /^\[[^\]]+\]$/.test(nextRaw)) {
+      const addTag = nextRaw.slice(1, -1).trim();
+      const existingTags = [];
+      const stripped = String(catalogSearchFilter || '').replace(/\[([^\]]+)\]/g, (_, inner) => {
+        inner.split(',').map(s => s.trim()).filter(Boolean).forEach(t => existingTags.push(t));
+        return ' ';
+      }).replace(/\s+/g, ' ').trim();
+      const merged = [...new Set([...existingTags.map(t => t.toLowerCase()), addTag.toLowerCase()])];
+      const tagToken = merged.length > 0 ? `[${merged.join(', ')}]` : '';
+      catalogSearchFilter = [stripped, tagToken].filter(Boolean).join(' ');
+    } else {
+      catalogSearchFilter = nextRaw;
+    }
+    watchFilter = 'all';
+    catalogTypeFilter = 'all';
+    catalogCollectionFilter = 'collected';
+    activeMovie = null;
+    activePersonData = null;
+    viewMode = 'collection';
+  }
   let confirmRewrite = false;
   let confirmRescan = false;
 
@@ -582,6 +653,7 @@
 
 
   async function handleWatchStatusChange(folderName, nextStatus) {
+    const previousStatus = databaseEntries.find(e => e.folder_name === folderName)?.watch_status || '';
     databaseEntries = databaseEntries.map(e =>
       e.folder_name === folderName ? { ...e, watch_status: nextStatus } : e
     );
@@ -593,13 +665,22 @@
       const title = databaseEntries.find(e => e.folder_name === folderName)?.title || folderName;
       offerUndo(activityId, `Updated watch status for "${title}".`);
     } catch (err) {
+      databaseEntries = databaseEntries.map(e =>
+        e.folder_name === folderName ? { ...e, watch_status: previousStatus } : e
+      );
+      if (activeMovie?.folder_name === folderName) {
+        activeMovie = { ...activeMovie, watch_status: previousStatus };
+      }
       statusMsg = `Watch status save failed: ${err}`;
+      return false;
     }
   }
 
+  $: filterRequestsAdult = /\[\s*[^\]]*\badult\b[^\]]*\]/i.test(catalogSearchFilter || '');
+  $: effectiveAdultMode = !isRemote && (showAdultOnly || filterRequestsAdult);
   $: adultFilteredEntries = databaseEntries.filter(item => {
     const hasAdultTag = (item.tags || '').toLowerCase().split(',').map(t => t.trim()).includes('adult');
-    return showAdultOnly ? hasAdultTag : !hasAdultTag;
+    return effectiveAdultMode ? hasAdultTag : !hasAdultTag;
   });
 
   $: visibleEntries = adultFilteredEntries.filter(item => {
@@ -741,21 +822,35 @@
     {likedCount}
     {hatedCount}
     {showBulkForm}
+    {showHelp}
     {importQueue}
     {activeAuditHealthFilter}
     {refreshingConnection}
     bind:personQuery
     onMountDrive={handleMountDrive}
     onRefresh={handleRefreshConnection}
-    onSwitchAudit={() => { viewHistory = []; activeMovie = null; activePersonData = null; viewMode = 'split'; }}
-    onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; viewMode = 'collection'; }}
+    onSwitchAudit={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; viewMode = 'split'; }}
+    onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = ''; viewMode = 'collection'; }}
     onAdultMousedown={startAdultHold}
     onAdultMouseup={cancelAdultHold}
     onAdultMouseleave={cancelAdultHold}
+    onCatalogAuditToggle={handleCatalogAuditToggle}
     onWatchFilter={(filter) => { watchFilter = filter; activeMovie = null; viewMode = 'collection'; }}
-    onFileLibrary={() => { showBulkForm = false; importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; }}
+    onStatistics={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = activeAuditHealthFilter === 'stats' ? '' : 'stats'; }}
+    onFileLibrary={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; }}
     onPickImport={pickImportFolder}
-    onToggleBulk={() => { const next = !showBulkForm; showBulkForm = next; if (next) { importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; } }}
+    onToggleBulk={() => { const next = !showBulkForm; showBulkForm = next; if (next) { showHelp = false; importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; } }}
+    onToggleHelp={() => {
+      if (viewMode !== 'split') {
+        viewHistory = []; activeMovie = null; activePersonData = null;
+        showBulkForm = false; importQueue = []; activeAuditHealthFilter = '';
+        viewMode = 'split'; showHelp = true;
+      } else {
+        const next = !showHelp;
+        showHelp = next;
+        if (next) { showBulkForm = false; importQueue = []; activeAuditHealthFilter = ''; }
+      }
+    }}
     onUniversalSearch={runUniversalSearch}
   />
 
@@ -841,6 +936,16 @@
 
   {:else if viewMode === 'movie' && activeMovie}
     <MovieDetailView
+      onProbeQuality={async (item) => {
+        const res = await probeItemQuality(item);
+        if (res?.quality) {
+          activeMovie = { ...activeMovie, quality: res.quality, folder_name: res.folder_name || activeMovie.folder_name };
+          databaseEntries = databaseEntries.map(e => e.id === item.id ? { ...e, quality: res.quality, folder_name: res.folder_name || e.folder_name } : e);
+          await runAudit();
+        }
+        return res;
+      }}
+      onFilterCatalog={(q) => applyCatalogFilter(q, false)}
       movie={activeMovie}
       onDrive={Boolean(activeMovie.folder_name) && diskFolders.includes(activeMovie.folder_name)}
       onBack={goBack}
@@ -923,6 +1028,14 @@
 
   {:else if viewMode === 'collection'}
     <CollectionView
+      onProbeQuality={async (item) => {
+        const res = await probeItemQuality(item);
+        if (res?.folder_name && res.folder_name !== item.folder_name) {
+          diskFolders = diskFolders.map(f => f === item.folder_name ? res.folder_name : f);
+        }
+        databaseEntries = databaseEntries.map(e => e.id === item.id ? { ...e, quality: res.quality || e.quality, folder_name: res.folder_name || e.folder_name } : e);
+        return res;
+      }}
       databaseEntries={visibleEntries}
       {diskFolders}
       {searchResults}
@@ -938,8 +1051,11 @@
       onWatchStatus={handleWatchStatusChange}
       onOpenMovie={openMoviePage}
     />
+  {:else if showHelp}
+    <HelpView />
   {:else}
     <AuditorView
+      onFilterCatalog={(q, appendTag = false) => applyCatalogFilter(q, appendTag)}
       onLookupMore={(key, nextLimit) => handleLookup(key, '', '', '', '', nextLimit)}
       {orphans}
       {databaseEntries}
@@ -964,6 +1080,65 @@
       }}
       onExportJson={handleExportJson}
       onRetryMissingMetadata={handleRetryMissingMetadata}
+      onAuditQualityMismatches={auditAllQualityMismatches}
+      onApplyProbedQuality={async (item, nextQuality) => {
+        const res = await applyProbedQuality(item, nextQuality);
+        if (!res?.renameSkippedExists) {
+          if (res.folder_name && res.folder_name !== item.folder_name) {
+            diskFolders = [...diskFolders.filter(f => f !== item.folder_name), res.folder_name];
+          }
+          databaseEntries = databaseEntries.map(e => e.id === item.id ? { ...e, quality: res.quality, folder_name: res.folder_name } : e);
+        }
+        await runAudit();
+        return res;
+      }}
+      onProbeSingleQuality={async (item) => {
+        const res = await probeItemQuality(item);
+        if (res?.quality && !res?.renameSkippedExists) {
+          if (res.folder_name && res.folder_name !== item.folder_name) {
+            diskFolders = [...diskFolders.filter(f => f !== item.folder_name), res.folder_name];
+          }
+          databaseEntries = databaseEntries.map(e => e.id === item.id ? { ...e, quality: res.quality, folder_name: res.folder_name } : e);
+          await runAudit();
+        }
+        return res;
+      }}
+      onDetectQuality={async (onProgress) => {
+        const pendingPatches = new Map();
+        const flushPatches = () => {
+          if (pendingPatches.size === 0) return;
+          databaseEntries = databaseEntries.map(e => pendingPatches.has(e.id) ? { ...e, ...pendingPatches.get(e.id) } : e);
+          pendingPatches.clear();
+        };
+        const res = await detectMissingQualities((done, total, rowPatch) => {
+          if (rowPatch?.id) {
+            pendingPatches.set(rowPatch.id, rowPatch);
+            if (pendingPatches.size >= 15 || done === total) flushPatches();
+          }
+          onProgress?.(done, total, rowPatch);
+        });
+        flushPatches();
+        await runAudit();
+        return res;
+      }}
+      onBackfillKeywords={async (onProgress) => {
+        const pendingPatches = new Map();
+        const flushPatches = () => {
+          if (pendingPatches.size === 0) return;
+          databaseEntries = databaseEntries.map(e => pendingPatches.has(e.id) ? { ...e, ...pendingPatches.get(e.id) } : e);
+          pendingPatches.clear();
+        };
+        const res = await backfillMissingTmdbKeywords((done, total, rowPatch) => {
+          if (rowPatch?.id) {
+            pendingPatches.set(rowPatch.id, rowPatch);
+            if (pendingPatches.size >= 15 || done === total) flushPatches();
+          }
+          onProgress?.(done, total, rowPatch);
+        });
+        flushPatches();
+        await runAudit();
+        return res;
+      }}
       onClearSubViews={() => { showBulkForm = false; importQueue = []; }}
       onToggleBulk={() => { const next = !showBulkForm; showBulkForm = next; if (next) { importQueue = []; auditResetNonce += 1; } }}
       onAudit={async (addedCount = 0) => {
@@ -974,6 +1149,7 @@
         }
       }}
       onClearImport={() => importQueue = []}
+      onRemoveImport={(key) => importQueue = importQueue.filter(item => item.key !== key)}
       onUndoActivity={handleUndoActivity}
       onLookup={handleLookup}
       onWikiLookup={handleWikiLookup}
@@ -983,6 +1159,7 @@
       onDeleteLogged={handleDelete}
       onPersonClick={openPersonPage}
       onSaveTags={handleSaveTags}
+      onWatchStatus={handleWatchStatusChange}
       onOpenMovie={openMoviePage}
     />
   {/if}

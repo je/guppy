@@ -2,6 +2,9 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import { DatabaseSync } from 'node:sqlite';
 
 const PORT = Number(process.env.GUPPY_PORT || 3456);
@@ -15,7 +18,7 @@ const { GUPPY_CONFIG } = cfgPath ? await import(cfgPath) : {
   GUPPY_CONFIG: {
     hostDriveRoot: '/Volumes/4TB0-SEAGATE',
     hostJellyRoot: '/Volumes/4TB0-SEAGATE/jelly',
-    artFilmsRoot: '/Volumes/4TB0-SEAGATE/jelly/art-films',
+    artFilmsRoot: '/Volumes/4TB0-SEAGATE/art-films',
     localShareMount: '/Volumes/jelly'
   }
 };
@@ -57,7 +60,18 @@ function broadcastDbChanged(source = 'server') {
   for (const client of sseClients) {
     try {
       client.write(payload);
-    } catch (_) {
+      if (ext === '.avi') {
+      for (let i = 0; i + 48 <= slice.length; i++) {
+        if (slice[i] === 0x61 && slice[i + 1] === 0x76 && slice[i + 2] === 0x69 && slice[i + 3] === 0x68) {
+          const w = slice.readUInt32LE(i + 40);
+          const h = slice.readUInt32LE(i + 44);
+          if (w >= 160 && h >= 120 && w <= 8192 && h <= 4320) {
+            return { width: w, height: h, tool: 'avi-avih' };
+          }
+        }
+      }
+    }
+  } catch (_) {
       sseClients.delete(client);
     }
   }
@@ -103,6 +117,116 @@ function getClientLabel(req, isRemoteClient) {
   const ip = !rawIp || rawIp === '::1' || rawIp === '127.0.0.1' ? HOST_IP : rawIp;
   const role = isRemoteClient ? 'client' : 'host';
   return `${ip} (${role})`;
+}
+
+function readEbmlVint(buf, offset) {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  if (!first) return null;
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 8 && (first & mask) === 0) { len += 1; mask >>= 1; }
+  if (len > 8 || offset + len > buf.length) return null;
+  let val = first & (mask - 1);
+  for (let i = 1; i < len; i++) val = val * 256 + buf[offset + i];
+  return { val, len };
+}
+
+function readEbmlId(buf, offset) {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  if (!first) return null;
+  let len = 1;
+  let mask = 0x80;
+  while (len <= 4 && (first & mask) === 0) { len += 1; mask >>= 1; }
+  if (len > 4 || offset + len > buf.length) return null;
+  let id = 0;
+  for (let i = 0; i < len; i++) id = id * 256 + buf[offset + i];
+  return { id, len };
+}
+
+function readUintBE(buf, offset, size) {
+  let v = 0;
+  for (let i = 0; i < size && offset + i < buf.length; i++) v = v * 256 + buf[offset + i];
+  return v;
+}
+
+function scanEbmlTracksBuffer(slice) {
+  const containers = new Set([0x18538067, 0x1654ae6b, 0xae, 0xe0]);
+  let width = 0;
+  let height = 0;
+  const walk = (pos, end) => {
+    while (pos < end - 2) {
+      const idInfo = readEbmlId(slice, pos);
+      if (!idInfo) break;
+      const sizeInfo = readEbmlVint(slice, pos + idInfo.len);
+      if (!sizeInfo) break;
+      const dataPos = pos + idInfo.len + sizeInfo.len;
+      const dataEnd = Math.min(end, dataPos + sizeInfo.val);
+      if (idInfo.id === 0xb0 && sizeInfo.val <= 4) width = readUintBE(slice, dataPos, sizeInfo.val);
+      else if (idInfo.id === 0xba && sizeInfo.val <= 4) height = readUintBE(slice, dataPos, sizeInfo.val);
+      else if (containers.has(idInfo.id)) walk(dataPos, dataEnd);
+      if (width > 0 && height > 0) return;
+      if (dataEnd <= pos) break;
+      pos = dataEnd;
+    }
+  };
+  walk(0, slice.length);
+  return { width, height };
+}
+
+async function probeNativeVideoDimensions(filePath) {
+  let fd;
+  try {
+    fd = await fs.open(filePath, 'r');
+    const stat = await fd.stat();
+    const headSize = Math.min(stat.size, 1048576);
+    const slice = Buffer.alloc(headSize);
+    await fd.read(slice, 0, headSize, 0);
+    const ext = path.extname(filePath).toLowerCase();
+
+    if (ext === '.mkv' || ext === '.webm') {
+      const direct = scanEbmlTracksBuffer(slice);
+      if (direct.width > 0 && direct.height > 0) return { ...direct, tool: 'ebml' };
+
+      // Check tail of file (last 512 KB) where mkvmerge/ffmpeg often writes Tracks
+      if (stat.size > headSize) {
+        const tailLen = Math.min(stat.size, 524288);
+        const tailBuf = Buffer.alloc(tailLen);
+        await fd.read(tailBuf, 0, tailLen, stat.size - tailLen);
+        for (let i = 0; i + 12 < tailBuf.length; i++) {
+          if (tailBuf[i] === 0x16 && tailBuf[i + 1] === 0x54 && tailBuf[i + 2] === 0xae && tailBuf[i + 3] === 0x6b) {
+            const tailHit = scanEbmlTracksBuffer(tailBuf.subarray(i));
+            if (tailHit.width > 0 && tailHit.height > 0) return { ...tailHit, tool: 'ebml-tail' };
+          }
+        }
+      }
+    }
+
+    if (ext === '.mp4' || ext === '.m4v' || ext === '.mov') {
+      let bestW = 0;
+      let bestH = 0;
+      for (let i = 0; i + 104 <= slice.length; i++) {
+        if (slice[i + 4] === 0x74 && slice[i + 5] === 0x6b && slice[i + 6] === 0x68 && slice[i + 7] === 0x64) {
+          const version = slice[i + 8];
+          const wOff = version === 1 ? i + 96 : i + 84;
+          if (wOff + 8 <= slice.length) {
+            const w = slice.readUInt16BE(wOff);
+            const h = slice.readUInt16BE(wOff + 4);
+            if (w >= 160 && h >= 120 && w <= 8192 && h <= 4320 && w * h > bestW * bestH) {
+              bestW = w;
+              bestH = h;
+            }
+          }
+        }
+      }
+      if (bestW > 0 && bestH > 0) return { width: bestW, height: bestH, tool: 'mp4-tkhd' };
+    }
+  } catch (_) {
+  } finally {
+    await fd?.close().catch(() => {});
+  }
+  return { width: 0, height: 0, tool: '' };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -320,6 +444,76 @@ const server = http.createServer(async (req, res) => {
         });
         fsSync.createReadStream(safeFile).pipe(res);
       }
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/api/media/probe') {
+      const chunks = []; for await (const c of req) chunks.push(c); const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      let folderPath = String(body.folderPath || '').trim();
+      const shareMount = GUPPY_CONFIG.localShareMount || '/Volumes/jelly';
+      if (folderPath === shareMount || folderPath.startsWith(shareMount + '/')) {
+        folderPath = HOST_JELLY_ROOT + folderPath.slice(shareMount.length);
+      }
+      const safeDir = folderPath && ALLOWED_ROOTS.some(r => folderPath === r || folderPath.startsWith(r + '/')) ? folderPath : '';
+      if (!safeDir || !fsSync.existsSync(safeDir)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ quality: '', width: 0, height: 0, file: '' }));
+        return;
+      }
+      const videoExts = new Set([...(GUPPY_CONFIG.videoExts || []), '.ts', '.vob']);
+      let bestFile = '';
+      let bestSize = -1;
+      const scanCandidates = [safeDir];
+      for (const ent of await fs.readdir(safeDir, { withFileTypes: true }).catch(() => [])) {
+        if (ent.isDirectory() && !ent.name.startsWith('.')) scanCandidates.push(path.join(safeDir, ent.name));
+      }
+      for (const dir of scanCandidates) {
+        for (const ent of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+          if (!ent.isFile() || ent.name.startsWith('.')) continue;
+          const ext = path.extname(ent.name).toLowerCase();
+          if (!videoExts.has(ext)) continue;
+          const full = path.join(dir, ent.name);
+          const st = await fs.stat(full).catch(() => null);
+          if (st && st.size > bestSize) {
+            bestSize = st.size;
+            bestFile = full;
+          }
+        }
+      }
+      if (!bestFile) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ quality: '', width: 0, height: 0, file: '' }));
+        return;
+      }
+      let width = 0;
+      let height = 0;
+      try {
+        const { stdout } = await execFileAsync('ffprobe', [
+          '-v', 'error', '-select_streams', 'v:0',
+          '-show_entries', 'stream=width,height', '-of', 'csv=p=0', bestFile
+        ], { timeout: 8000 });
+        const parts = String(stdout || '').trim().split(',').map(Number);
+        if (parts[0] > 0 && parts[1] > 0) { width = parts[0]; height = parts[1]; }
+      } catch (_) {}
+      if ((!width || !height) && fsSync.existsSync('/usr/bin/mdls')) {
+        try {
+          const { stdout: wOut } = await execFileAsync('/usr/bin/mdls', ['-raw', '-name', 'kMDItemPixelWidth', bestFile], { timeout: 5000 });
+          const { stdout: hOut } = await execFileAsync('/usr/bin/mdls', ['-raw', '-name', 'kMDItemPixelHeight', bestFile], { timeout: 5000 });
+          const w = Number(String(wOut || '').trim());
+          const h = Number(String(hOut || '').trim());
+          if (w > 0 && h > 0) { width = w; height = h; }
+        } catch (_) {}
+      }
+      let quality = '';
+      if (width > 0 && height > 0) {
+        quality = (width >= 3800 || height >= 2100) ? '2160p'
+          : (width >= 1900 || height >= 1000) ? '1080p'
+          : (width >= 1200 || height >= 700) ? '720p'
+          : (height >= 540) ? '576p'
+          : '480p';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ quality, width, height, file: path.basename(bestFile), tool: tool || (width > 0 ? 'mdls' : 'none') }));
       return;
     }
 

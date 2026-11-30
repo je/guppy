@@ -3,7 +3,9 @@ export async function discoverImportFolder(selected, existingInputs, {
   videoExts,
   inferMetadata,
   inferFolder,
-  parseLooseTvFilename
+  parseLooseTvFilename,
+  probePath = null,
+  mergeSourceWithResolution = null
 }) {
   const entries = await readDir(selected);
   const items = [];
@@ -75,9 +77,14 @@ export async function discoverImportFolder(selected, existingInputs, {
               season_number: subParsedTv.season_number,
               watch_status: ''
             }
-          : (entry.isDirectory
-              ? await inferFolder(`${selected}/${entry.name}`, entry.name)
-              : inferMetadata(entry.name))
+          : await (async () => {
+              const base = entry.isDirectory ? await inferFolder(`${selected}/${entry.name}`, entry.name) : inferMetadata(entry.name);
+              if (!probePath) return base;
+              const p = await probePath(`${selected}/${entry.name}`).catch(() => null);
+              if (!p?.quality && !p?.sizeText) return base;
+              const q = p.quality ? (mergeSourceWithResolution ? mergeSourceWithResolution(base.quality, p.quality) : p.quality) : base.quality;
+              return { ...base, quality: q, probedSizeText: p.sizeText || '' };
+            })()
       );
     }
   }

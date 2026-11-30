@@ -79,8 +79,8 @@ test('database migrations upgrade legacy tables, preserve rows, and run idempote
   assert.ok(videoColumns.includes('imdb_id_source'));
   assert.ok(videoColumns.includes('episodes_json'));
   assert.ok(activityColumns.includes('undo_payload'));
-  assert.equal(versions.length, 2);
-  assert.deepEqual(versions.map(row => row.version), [1, 2]);
+  assert.equal(versions.length, 5);
+  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 5 }, (_, i) => i + 1));
   sqlite.close();
 });
 
@@ -537,6 +537,56 @@ test('IMDb fallback distinguishes service failures from a successful no-match re
   }
 });
 
+test('TMDb bulk-search mode returns candidates without enriching each result', async () => {
+  const origWindow = globalThis.window;
+  const urls = [];
+  globalThis.window = {
+    fetch: async (url) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({
+        results: [{
+          id: 123,
+          title: 'Fast Lookup',
+          release_date: '2000-01-01',
+          poster_path: '/poster.jpg',
+          adult: false
+        }]
+      }), { status: 200 });
+    }
+  };
+  try {
+    const results = await store.searchTmdb('Fast Lookup', '2000', '', 8, { includeEnrichment: false });
+    assert.equal(results.length, 1);
+    assert.equal(results[0].title, 'Fast Lookup');
+    assert.ok(urls.every(url => url.includes('/3/search/movie')));
+    assert.equal(urls.length, 2);
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('TV bulk-search mode skips per-show season detail requests', async () => {
+  const origWindow = globalThis.window;
+  const urls = [];
+  globalThis.window = {
+    fetch: async (url) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({
+        results: [{ id: 456, name: 'Fast Show', first_air_date: '2020-01-01' }]
+      }), { status: 200 });
+    }
+  };
+  try {
+    const results = await store.searchTmdbTv('Fast Show', '2020', { includeSeasonDetails: false });
+    assert.equal(results.length, 1);
+    assert.deepEqual(results[0].seasons, [1]);
+    assert.equal(urls.length, 1);
+    assert.ok(urls[0].includes('/3/search/tv'));
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
 test('Tauri HTTP capability allows IMDb suggestion and Wikidata fallback endpoints', () => {
   const capabilities = JSON.parse(fs.readFileSync('src-tauri/capabilities/default.json', 'utf8'));
   const http = capabilities.permissions.find(permission => permission.identifier === 'http:default');
@@ -586,4 +636,143 @@ test('searchUniversal enforces strict [adult] filtering and title + date range +
   } finally {
     globalThis.window = origWindow;
   }
+});
+
+test('searchUniversal treats text as title-only when year/keywords present, title-or-person otherwise, and supports standalone year/keyword discover', async () => {
+  const origWindow = globalThis.window;
+  const calledUrls = [];
+  globalThis.window = {
+    fetch: async (url) => {
+      const u = String(url);
+      calledUrls.push(u);
+      if (u.includes('/3/search/keyword')) {
+        const qKw = new URL(u).searchParams.get('query');
+        const idMap = { noir: 701, slasher: 702 };
+        return new Response(JSON.stringify({ results: idMap[qKw] ? [{ id: idMap[qKw], name: qKw }] : [] }), { status: 200 });
+      }
+      if (u.includes('/3/search/person')) {
+        return new Response(JSON.stringify({
+          results: [{ id: 50, name: 'Sherri Smith', adult: false, profile_path: '/ss.jpg', known_for_department: 'Acting', known_for: [] }]
+        }), { status: 200 });
+      }
+      if (u.includes('/3/person/50')) {
+        return new Response(JSON.stringify({ id: 50, name: 'Sherri Smith', birthday: '1950-01-01' }), { status: 200 });
+      }
+      if (u.includes('/3/search/movie')) {
+        return new Response(JSON.stringify({
+          results: [
+            { id: 201, title: 'Sherri Smith Story', release_date: '1970-06-01', adult: true, poster_path: '/sss.jpg' },
+            { id: 202, title: 'Other Movie', release_date: '1971-03-01', adult: false, poster_path: '/om.jpg' }
+          ]
+        }), { status: 200 });
+      }
+      if (u.includes('/3/discover/movie')) {
+        const parsed = new URL(u);
+        const kws = parsed.searchParams.get('with_keywords') || '';
+        const gte = parsed.searchParams.get('primary_release_date.gte') || '';
+        return new Response(JSON.stringify({
+          results: [{
+            id: 301,
+            title: `Discover (${gte || 'all'}) [${kws || 'none'}]`,
+            release_date: gte || '1975-01-01',
+            adult: parsed.searchParams.get('include_adult') === 'true',
+            poster_path: '/disc.jpg'
+          }]
+        }), { status: 200 });
+      }
+      if (u.includes('/3/movie/')) {
+        return new Response(JSON.stringify({ id: 201, credits: { crew: [], cast: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }
+  };
+  try {
+    // 1. Plain text without year/keywords -> searches both person and title
+    calledUrls.length = 0;
+    const plainRes = await store.searchUniversal('Sherri Smith');
+    assert.equal(plainRes.people.length, 1);
+    assert.equal(plainRes.people.at(0).name, 'Sherri Smith');
+
+    // 2. Text WITH year range + [adult] -> searches title-only (does NOT search person)
+    calledUrls.length = 0;
+    const constrainedRes = await store.searchUniversal('Sherri Smith (1970-1971) [adult]');
+    assert.equal(constrainedRes.people.length, 0);
+    assert.equal(calledUrls.some(u => u.includes('/3/search/person')), false);
+    assert.deepEqual(constrainedRes.movies.map(m => m.title), ['Sherri Smith Story']);
+
+    // 3. Keywords + year range alone -> returns discover results in range with all keywords
+    const kwYearRes = await store.searchUniversal('(1970-1971) [noir, slasher]');
+    assert.equal(kwYearRes.movies.at(0).title, 'Discover (1970-01-01) [701,702]');
+
+    // 4. Keywords alone -> returns every title with all searched keywords
+    const kwOnlyRes = await store.searchUniversal('[noir, slasher]');
+    assert.equal(kwOnlyRes.movies.at(0).title, 'Discover (all) [701,702]');
+
+    // 5. Year range alone -> returns titles in that release year range
+    const yearOnlyRes = await store.searchUniversal('(1970-1971)');
+    assert.equal(yearOnlyRes.movies.at(0).title, 'Discover (1970-01-01) [none]');
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('Migration v3 backfills collected_at and creates status_history table', async () => {
+  const executed = [];
+  const mockDb = {
+    async select(sql) {
+      if (sql.includes('SELECT version FROM schema_migrations')) return [{ version: 1 }, { version: 2 }];
+      if (sql.includes("pragma_table_info('wishlist_videos')")) return [{ name: 'id' }, { name: 'status' }];
+      return [];
+    },
+    async execute(sql, params = []) {
+      executed.push({ sql, params });
+    }
+  };
+  const { runDbMigrations } = await import('../src/lib/dbMigrations.js');
+  await runDbMigrations(mockDb);
+  assert.equal(executed.some(e => e.sql.includes('ADD COLUMN collected_at')), true);
+  assert.equal(executed.some(e => e.sql.includes('SET collected_at =')), true);
+  assert.equal(executed.some(e => e.sql.includes('CREATE TABLE IF NOT EXISTS status_history')), true);
+  assert.equal(executed.some(e => e.params?.[0] === 3 && e.params?.[1] === 'availability-and-status-history'), true);
+});
+
+test('fetchEnrichedMovie captures tmdb_keywords separately from personal tags', async () => {
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    fetch: async (url) => {
+      if (String(url).includes('/3/movie/991122')) {
+        return new Response(JSON.stringify({
+          id: 991122,
+          title: 'Keyword Test Film',
+          release_date: '1974-05-01',
+          imdb_id: 'tt0071234',
+          genres: [{ name: 'Thriller' }],
+          keywords: { keywords: [{ id: 1, name: 'giallo' }, { id: 2, name: 'venice, italy' }] },
+          credits: { crew: [{ job: 'Director', name: 'Aldo Lado' }], cast: [] }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+  };
+  try {
+    const res = await store.fetchEnrichedMovie({ id: 991122, title: 'Keyword Test Film', release_date: '1974-05-01' });
+    assert.equal(res.tmdb_keywords, 'giallo, venice, italy');
+    assert.equal(res.genres, 'Thriller');
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('normalizeQualityResolution and mergeSourceWithResolution preserve source tags while normalizing resolution', () => {
+  assert.equal(store.normalizeQualityResolution('WEBDL-1080p'), '1080p');
+  assert.equal(store.normalizeQualityResolution('BluRay-720p'), '720p');
+  assert.equal(store.normalizeQualityResolution('4K'), '2160p');
+  assert.equal(store.normalizeQualityResolution('DVDRip'), '480p');
+  assert.equal(store.normalizeQualityResolution('VHS'), '480p');
+  assert.equal(store.normalizeQualityResolution(''), '');
+
+  assert.equal(store.mergeSourceWithResolution('WEBDL-720p', '1080p'), 'WEBDL-1080p');
+  assert.equal(store.mergeSourceWithResolution('BluRay-1080p', '480p'), 'BluRay-480p');
+  assert.equal(store.mergeSourceWithResolution('DVDRip', '480p'), 'DVDRip-480p');
+  assert.equal(store.mergeSourceWithResolution('', '1080p'), '1080p');
 });

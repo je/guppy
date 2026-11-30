@@ -82,6 +82,46 @@ const migrations = [
         );
       }
     }
+  },
+  {
+    version: 3,
+    name: 'availability-and-status-history',
+    async up(db) {
+      await addMissingColumns(db, 'wishlist_videos', [['collected_at', "TEXT DEFAULT ''"]]);
+      await db.execute(`
+        UPDATE wishlist_videos
+        SET collected_at = datetime('2000-01-01 00:00:00', '+' || id || ' seconds')
+        WHERE COALESCE(status, 'owned') != 'wanted'
+          AND (collected_at IS NULL OR TRIM(collected_at) = '')
+      `);
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS status_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          folder_name TEXT NOT NULL,
+          title TEXT DEFAULT '',
+          event_type TEXT NOT NULL,
+          old_value TEXT DEFAULT '',
+          new_value TEXT DEFAULT '',
+          changed_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+      `);
+      await db.execute(`CREATE INDEX IF NOT EXISTS idx_status_history_folder ON status_history(folder_name)`);
+      await db.execute(`CREATE INDEX IF NOT EXISTS idx_status_history_changed ON status_history(changed_at DESC)`);
+    }
+  },
+  {
+    version: 4,
+    name: 'tmdb-keywords-column',
+    async up(db) {
+      await addMissingColumns(db, 'wishlist_videos', [['tmdb_keywords', "TEXT DEFAULT ''"]]);
+    }
+  },
+  {
+    version: 5,
+    name: 'tmdb-synced-at-column',
+    async up(db) {
+      await addMissingColumns(db, 'wishlist_videos', [['tmdb_synced_at', "TEXT DEFAULT ''"]]);
+    }
   }
 ];
 

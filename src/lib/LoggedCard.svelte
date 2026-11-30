@@ -1,9 +1,10 @@
 <script>
+  import { onMount } from 'svelte';
   import Icon from '$lib/Icon.svelte';
   import { getPrimaryVideoExt, THE_MOVIES_ROOT, MEDIA_ROOT, TV_ROOT } from '$lib/guppyStore.js';
   import { exists } from '@tauri-apps/plugin-fs';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
-  import { getMediaRoot, fetchMovieKeywords, computeSeasonWatchStatus, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
+  import { getMediaRoot, fetchMovieKeywords, computeSeasonWatchStatus, playInVlc, resolveLocalMediaPath, probeVideoPath, splitTagsList, fetchImdbKeywords, saveImdbKeywordsForEntry } from '$lib/guppyStore.js';
   export let item;
   export let layout = 'cards';
   export let onDrive = true;
@@ -18,6 +19,23 @@
   export let onWatchStatus;
   export let onOpenMovie;
   export let auditIconTitle = false;
+  export let onProbeQuality = null;
+  export let probeTitle = 'Probe video resolution from file';
+  export let showFolderPath = false;
+  export let statusNote = '';
+  let probingQuality = false;
+  let dupSizeNote = '';
+  let dupFileName = '';
+  onMount(async () => {
+    try {
+      if (!showFolderPath || !item?.folder_name) return;
+      const root = getMediaRoot(item);
+      if (!root) return;
+      const info = await probeVideoPath(`${root}/${item.folder_name}`);
+      dupSizeNote = info?.sizeText || '';
+      dupFileName = info?.file || '';
+    } catch (_) {}
+  });
   export let successMessage = '';
 
   $: isAdultCard = String(item?.tags || '').toLowerCase().split(',').map(s => s.trim()).includes('adult');
@@ -45,6 +63,7 @@
   let draftTags = item.tags || '';
   let draftClips = item.clips || '';
   let suggestedTags = [];
+  let extendedSuggestedTags = [];
   let loadingTags = false;
   let copiedNote = false;
   let confirmDelete = false;
@@ -187,15 +206,20 @@
     draftTags = item.tags || '';
     draftClips = item.clips || '';
     editingTags = !editingTags;
-    if (editingTags && suggestedTags.length === 0) {
+    if (editingTags && suggestedTags.length === 0 && extendedSuggestedTags.length === 0) {
       loadingTags = true;
-      suggestedTags = await fetchMovieKeywords(item).catch(() => []);
+      const [tmdbList, extList] = await Promise.all([
+        fetchMovieKeywords(item).catch(() => []),
+        item?.imdb_id ? fetchImdbKeywords(item.imdb_id).catch(() => []) : Promise.resolve([])
+      ]);
+      suggestedTags = tmdbList;
+      extendedSuggestedTags = extList;
       loadingTags = false;
     }
   }
 
   function toggleSuggestedTag(tag) {
-    const current = draftTags.split(',').map(s => s.trim()).filter(Boolean);
+    const current = splitTagsList(draftTags);
     const lower = tag.toLowerCase();
     if (current.some(t => t.toLowerCase() === lower)) {
       draftTags = current.filter(t => t.toLowerCase() !== lower).join(', ');
@@ -205,6 +229,10 @@
   }
 
   async function submitTags() {
+    if (extendedSuggestedTags.length > 0 && !item?.imdb_keywords) {
+      const savedCsv = await saveImdbKeywordsForEntry(item, extendedSuggestedTags).catch(() => '');
+      if (savedCsv) item = { ...item, imdb_keywords: savedCsv, imdb_keywords_synced_at: new Date().toISOString() };
+    }
     await onSaveTags?.(item.folder_name, draftTags, draftClips);
     editingTags = false;
   }
@@ -215,8 +243,10 @@
     return match && !match.at(1).startsWith('imdbid-') ? match.at(1).trim() : '';
   }
 
-  $: tagList = (item.tags || '').split(',').map(s => s.trim()).filter(Boolean);
-  $: clipList = (item.clips || '').split(',').map(s => s.trim()).filter(Boolean);
+  $: tagList = splitTagsList(item.tags);
+  $: clipList = splitTagsList(item.clips);
+  $: tmdbKwList = splitTagsList(item.tmdb_keywords);
+  $: extKwList = splitTagsList(item.imdb_keywords);
 
   $: tvEpisodeCounts = (() => {
     if (item?.media_type !== 'tv' || !item?.episodes_json) return { owned: 0, total: 0 };
@@ -345,6 +375,15 @@
           {/if}
         </div>
 
+        {#if showFolderPath && item.folder_name}
+          <div class="mono" style="font-size: 0.73rem; color: #555; word-break: break-all; margin: 2px 0 4px;">
+            <div>{getMediaRoot(item).split('/').pop()}/{item.folder_name}{#if dupSizeNote}{' '}<span>{dupSizeNote}</span>{/if}</div>
+            {#if dupFileName}<div style="color: #7a7568; margin-top: 1px;">{dupFileName}</div>{/if}
+          </div>
+        {/if}
+        {#if statusNote}
+          <div class="mono" style="font-size: 0.74rem; color: #8a5300; margin: 2px 0 4px;">{statusNote}</div>
+        {/if}
         <div class="badge-action-row">
           {#if auditIconTitle}
             <button
@@ -392,6 +431,9 @@
               {/if}
             </button>
 
+            {#if onProbeQuality && onDrive && item.status !== 'wanted' && (item.media_type || 'movie') === 'movie'}
+              <button type="button" class="icon-btn" disabled={probingQuality} on:click={async () => { if (probingQuality) return; probingQuality = true; try { await onProbeQuality(item); } finally { probingQuality = false; } }} title={probeTitle} aria-label="Probe video resolution"><svg class:spin={probingQuality} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><polyline points="15 9 18 9 18 12"/><polyline points="9 15 6 15 6 12"/><line x1="18" y1="9" x2="14" y2="13"/><line x1="6" y1="15" x2="10" y2="11"/></svg></button>
+            {/if}
             <button type="button" class="icon-btn" on:click={toggleLookupBox} title="Edit search & re-lookup metadata" aria-label="Lookup">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
             </button>
@@ -493,13 +535,30 @@
             </div>
             {/if}
 
-        {#if tagList.length > 0 || clipList.length > 0}
+        {#if tagList.length > 0 || tmdbKwList.length > 0 || extKwList.length > 0 || clipList.length > 0}
+          {@const seenLower = new Set(tagList.map(t => t.toLowerCase()))}
+          {@const uniqueTmdb = tmdbKwList.filter(kw => { const k = kw.toLowerCase(); if (seenLower.has(k)) return false; seenLower.add(k); return true; })}
+          {@const uniqueExt = extKwList.filter(kw => { const k = kw.toLowerCase(); if (seenLower.has(k)) return false; seenLower.add(k); return true; })}
+          {@const mergedCardTags = [
+            ...tagList.map(name => ({ name, kind: 'local' })),
+            ...uniqueTmdb.map(name => ({ name, kind: 'tmdb' })),
+            ...uniqueExt.map(name => ({ name, kind: 'extended' }))
+          ]}
           <div class="taxonomy-rows">
-            {#if tagList.length > 0}
+            {#if mergedCardTags.length > 0}
               <div class="tax-line">
-                <span class="tax-label">Tags:</span>
-                {#each tagList as tag}
-                  <button type="button" class="tax-pill" on:click={() => onTagClick?.(tag)}>{tag}</button>
+                {#each mergedCardTags as t}
+                  <button
+                    type="button"
+                    class="tax-pill"
+                    style={t.kind === 'local'
+                      ? 'color: #111; border-color: #111;'
+                      : t.kind === 'extended'
+                        ? 'color: #7a7568; border: 1px dashed #9e998b;'
+                        : 'color: #7a7568; border-color: #c8c4b8;'}
+                    on:click={() => onTagClick?.(t.name)}
+                    title={t.kind === 'local' ? `Tag: ${t.name}` : t.kind === 'extended' ? `Extended keyword: ${t.name}` : `TMDb keyword: ${t.name}`}
+                  >{t.name}</button>
                 {/each}
               </div>
             {/if}
@@ -519,21 +578,38 @@
             <input type="text" placeholder="Tags (comma-separated: noir, space opera)" bind:value={draftTags} />
 
             {#if loadingTags}
-              <div class="muted g-st-3a883c">Loading TMDb tags…</div>
-            {:else if suggestedTags.length > 0}
-              <div class="suggest-row">
-                <span class="tax-label">TMDb:</span>
-                {#each suggestedTags as tag}
-                  <button
-                    type="button"
-                    class="tax-pill suggest-pill"
-                    class:active-pill={activeTagSet.has(tag)}
-                    on:click={() => toggleSuggestedTag(tag)}
-                  >
-                    {activeTagSet.has(tag) ? '✓ ' : ''}{tag}
-                  </button>
-                {/each}
-              </div>
+              <div class="muted g-st-3a883c">Loading tags…</div>
+            {:else}
+              {#if suggestedTags.length > 0}
+                <div class="suggest-row">
+                  <span class="tax-label">TMDb:</span>
+                  {#each suggestedTags as tag}
+                    <button
+                      type="button"
+                      class="tax-pill suggest-pill"
+                      class:active-pill={activeTagSet.has(tag)}
+                      on:click={() => toggleSuggestedTag(tag)}
+                    >
+                      {activeTagSet.has(tag) ? '✓ ' : ''}{tag}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+              {#if extendedSuggestedTags.length > 0}
+                <div class="suggest-row">
+                  <span class="tax-label">Extended:</span>
+                  {#each extendedSuggestedTags as tag}
+                    <button
+                      type="button"
+                      class="tax-pill suggest-pill"
+                      class:active-pill={activeTagSet.has(tag)}
+                      on:click={() => toggleSuggestedTag(tag)}
+                    >
+                      {activeTagSet.has(tag) ? '✓ ' : ''}{tag}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             {/if}
 
             <input type="text" placeholder="Clips (comma-separated: nazi salute, beheading)" bind:value={draftClips} />

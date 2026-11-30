@@ -12,7 +12,7 @@
     MEDIA_ROOT,
     loadActivityLog,
     clearActivityLog,
-    scanMissingSidecarsOnDisk,
+    scanMissingSidecarsOnDisk, splitTagsList,
     syncMissingJellyfinSidecars
   } from '$lib/guppyStore.js';
 
@@ -32,6 +32,20 @@
   export let onRescanLibrary = null;
   export let onExportJson = null;
   export let onRetryMissingMetadata = null;
+  export let onBackfillKeywords = null;
+  export let onDetectQuality = null;
+  export let onProbeSingleQuality = null;
+  export let onAuditQualityMismatches = null;
+  export let onApplyProbedQuality = null;
+  let qualityMismatchEntries = [];
+  let auditingMismatches = false;
+  let mismatchProgressText = '';
+  let fixingAllMismatches = false;
+  let detectingQuality = false;
+  let qualityProgressText = '';
+  let fetchingKeywords = false;
+  let keywordProgressText = '';
+  let healthDisplayLimit = 60;
   export let onUndoActivity = null;
   let confirmRescan = false;
   let confirmRewrite = false;
@@ -40,7 +54,6 @@
   $: if (openMetafilesNonce !== lastOpenMetafilesNonce) {
     lastOpenMetafilesNonce = openMetafilesNonce;
     activeHealthFilter = 'metafiles';
-    showRecentActivity = false;
     onClearSubViews?.();
   }
 
@@ -66,10 +79,10 @@
     if (showBulkForm || importQueue.length > 0) showRecentActivity = false;
   }
   $: if (showBulkForm || importQueue.length > 0) {
-    showRecentActivity = false;
   }
   export let onAudit;
   export let onClearImport;
+  export let onRemoveImport = null;
   export let onLookup;
   export let onLookupMore = null;
   export let onWikiLookup;
@@ -78,6 +91,7 @@
   export let onUpdateLogged;
   export let onDeleteLogged;
   export let onPersonClick;
+  export let onFilterCatalog = null;
   export let onSaveTags;
   export let onOpenMovie;
   export let onWatchStatus;
@@ -130,29 +144,33 @@
   async function retryMissingMetadata() {
     if (retryingMetadata || !onRetryMissingMetadata) return;
     retryingMetadata = true;
-    metadataRetryMessage = '';
-    if (metadataRetryTimer) clearTimeout(metadataRetryTimer);
+    setAuditMessage('');
     try {
       const result = await onRetryMissingMetadata();
       await refreshAuditExtras(true);
       if (result && typeof result === 'object' && 'remaining' in result) {
-        metadataRetryMessage = result.remaining === 0
+        setAuditMessage(result.remaining === 0
           ? 'All catalog entries now have IMDb IDs.'
           : result.resolved > 0
             ? `Resolved ${result.resolved} IMDb ID(s); ${result.remaining} still unmatched.`
-            : `No additional IMDb IDs were found; ${result.remaining} still unmatched.`;
+            : `No additional IMDb IDs were found; ${result.remaining} still unmatched.`);
       } else {
-        metadataRetryMessage = result
+        setAuditMessage(result
           ? 'Catalog metadata refreshed.'
-          : 'No additional metadata was found.';
+          : 'No additional metadata was found.');
       }
     } catch (err) {
-      metadataRetryMessage = `Metadata retry failed: ${err}`;
+      setAuditMessage(`Metadata retry failed: ${err}`);
     } finally {
       retryingMetadata = false;
-      metadataRetryTimer = setTimeout(() => {
-        metadataRetryMessage = '';
-      }, 4000);
+    }
+  }
+
+  function setAuditMessage(msg) {
+    clearTimeout(metadataRetryTimer);
+    metadataRetryMessage = msg;
+    if (msg) {
+      metadataRetryTimer = setTimeout(() => { setAuditMessage(''); }, 4000);
     }
   }
 
@@ -254,7 +272,7 @@
     }
   }
 
-  onMount(refreshAuditExtras);
+  onMount(() => { setTimeout(() => { refreshAuditExtras(); }, 120); });
 
   $: if (databaseEntries && diskFolders) {
     refreshAuditExtras();
@@ -265,6 +283,13 @@
   $: noImdbEntries = databaseEntries.filter(
     i => !i.imdb_id || !i.imdb_id.trim()
   );
+  $: noKeywordsEntries = databaseEntries.filter(i => {
+    const cleanImdb = String(i.imdb_id || '').trim();
+    const hasImdb = /^tt\d{6,9}$/i.test(cleanImdb);
+    const needTmdb = (!i.tmdb_keywords || !i.tmdb_keywords.trim()) && (!i.tmdb_synced_at || !i.tmdb_synced_at.trim()) && (Number(i.tmdb_id) > 0 || hasImdb);
+    const needImdb = hasImdb && (!i.imdb_keywords || !i.imdb_keywords.trim()) && (!i.imdb_keywords_synced_at || !i.imdb_keywords_synced_at.trim());
+    return needTmdb || needImdb;
+  });
   $: noQualityEntries = databaseEntries.filter(
     i => i.status !== 'wanted' && (i.media_type || 'movie') === 'movie' && (!i.quality || !i.quality.trim())
   );
@@ -281,36 +306,144 @@
     }
   });
 
+  $: duplicateEntries = (() => {
+    const ownedMovies = databaseEntries.filter(i => i.status !== 'wanted' && (i.media_type || 'movie') === 'movie');
+    const byKey = new Map();
+    for (const item of ownedMovies) {
+      const imdb = String(item.imdb_id || '').trim().toLowerCase();
+      const titleKey = `${String(item.title || '').trim().toLowerCase()}::${String(item.year || '').trim()}`;
+      const key = imdb ? `imdb:${imdb}` : (String(item.title || '').trim() ? `title:${titleKey}` : '');
+      if (!key) continue;
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push(item);
+    }
+    const dups = [];
+    for (const group of byKey.values()) {
+      if (group.length > 1) dups.push(...group);
+    }
+    return dups.sort((a, b) =>
+      String(a.title || a.folder_name || '').localeCompare(String(b.title || b.folder_name || ''), undefined, { sensitivity: 'base' })
+      || String(a.quality || '').localeCompare(String(b.quality || ''))
+    );
+  })();
+
   $: missingMetafiles = missingSidecars;
+
+  $: combinedQualityEntries = (() => {
+    const mismatchById = new Map(qualityMismatchEntries.map(m => [m.id, m]));
+    const merged = new Map();
+    for (const item of noQualityEntries) merged.set(item.id, mismatchById.get(item.id) || item);
+    for (const item of qualityMismatchEntries) if (!merged.has(item.id)) merged.set(item.id, item);
+    return [...merged.values()].sort((a, b) =>
+      String(a.title || a.folder_name || '').localeCompare(String(b.title || b.folder_name || ''), undefined, { sensitivity: 'base' })
+    );
+  })();
 
   $: activeHealthList =
     activeHealthFilter === 'metafiles' ? missingMetafiles :
     activeHealthFilter === 'imdb' ? noImdbEntries :
-    activeHealthFilter === 'quality' ? noQualityEntries :
+    activeHealthFilter === 'quality' ? combinedQualityEntries :
     activeHealthFilter === 'tv' ? incompleteTvEntries :
+    activeHealthFilter === 'duplicates' ? duplicateEntries :
+    activeHealthFilter === 'keywords' ? noKeywordsEntries :
     [];
 
   $: activeHealthLabel =
     activeHealthFilter === 'metafiles' ? 'Missing Poster or NFO Metafiles' :
     activeHealthFilter === 'imdb' ? 'Missing IMDb IDs' :
-    activeHealthFilter === 'quality' ? 'Unknown File Quality' :
+    activeHealthFilter === 'quality' ? 'Quality Issues' :
     activeHealthFilter === 'tv' ? 'Seasons with Missing Episodes' :
+    activeHealthFilter === 'duplicates' ? 'Duplicate Folders' :
+    activeHealthFilter === 'keywords' ? 'Missing Keywords' :
     '';
 
+  let selectedStatsTags = [];
+
+  function toggleStatsTag(name) {
+    const key = String(name || '').trim();
+    if (!key) return;
+    const lower = key.toLowerCase();
+    if (selectedStatsTags.some(t => t.toLowerCase() === lower)) {
+      selectedStatsTags = selectedStatsTags.filter(t => t.toLowerCase() !== lower);
+    } else {
+      selectedStatsTags = [...selectedStatsTags, key];
+    }
+  }
+
+  function countDualBreakdown(entries, diskSet, extractor, limit = 0) {
+    const counts = new Map();
+    for (const item of entries) {
+      const isAvail = item.status !== 'wanted' && diskSet.has(item.folder_name);
+      const seenInEntry = new Set();
+      for (const rawVal of extractor(item)) {
+        const label = String(rawVal || '').trim();
+        if (!label || seenInEntry.has(label.toLowerCase())) continue;
+        seenInEntry.add(label.toLowerCase());
+        const cur = counts.get(label) || { name: label, listed: 0, available: 0 };
+        cur.listed += 1;
+        if (isAvail) cur.available += 1;
+        counts.set(label, cur);
+      }
+    }
+    const sorted = [...counts.values()]
+      .sort((a, b) => b.listed - a.listed || b.available - a.available || a.name.localeCompare(b.name));
+    return limit > 0 ? sorted.slice(0, limit) : sorted;
+  }
+
+  $: diskFolderSet = new Set(diskFolders);
+  $: allTagStats = (() => {
+    const map = new Map();
+    for (const item of databaseEntries) {
+      const personal = splitTagsList(item.tags);
+      const tmdb = splitTagsList(item.tmdb_keywords);
+      const ext = splitTagsList(item.imdb_keywords);
+      for (const t of personal) {
+        const k = t.toLowerCase();
+        const cur = map.get(k) || { name: t, count: 0, kind: 'local' };
+        cur.kind = 'local';
+        cur.count += 1;
+        map.set(k, cur);
+      }
+      const seenItem = new Set(personal.map(t => t.toLowerCase()));
+      for (const kw of tmdb) {
+        const k = kw.toLowerCase();
+        if (seenItem.has(k)) continue;
+        seenItem.add(k);
+        const cur = map.get(k) || { name: kw, count: 0, kind: 'tmdb' };
+        if (cur.kind !== 'local') cur.kind = 'tmdb';
+        cur.count += 1;
+        map.set(k, cur);
+      }
+      for (const kw of ext) {
+        const k = kw.toLowerCase();
+        if (seenItem.has(k)) continue;
+        seenItem.add(k);
+        const cur = map.get(k) || { name: kw, count: 0, kind: 'extended' };
+        cur.count += 1;
+        map.set(k, cur);
+      }
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  })();
+  $: directorStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => String(i.director || '').split(','), 40) : [];
+  $: yearStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => (Number(i.year) ? [String(i.year)] : [])) : [];
+  $: castStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => String(i.cast_list || '').split(','), 40) : [];
+  $: visibleYearStats = yearStats.slice(0, Math.max(directorStats.length, castStats.length));
+
   function resetToAuditHome() {
+    setAuditMessage('');
     activeHealthFilter = '';
-    showRecentActivity = true;
     onClearSubViews?.();
   }
 
   function toggleHealthFilter(key) {
+    setAuditMessage('');
     const next = activeHealthFilter === key ? '' : key;
     activeHealthFilter = next;
+    healthDisplayLimit = 60;
     if (next) {
-      showRecentActivity = false;
       onClearSubViews?.();
     } else if (!showBulkForm && importQueue.length === 0) {
-      showRecentActivity = true;
     }
   }
 
@@ -335,23 +468,23 @@
   }
 </script>
 
-{#if !showBulkForm && importQueue.length === 0}
+{#if !showBulkForm && importQueue.length === 0 && activeHealthFilter !== 'stats'}
 <div class="audit-health-bar" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%;">
-  <button
-    type="button"
-    class="audit-health-pill"
-    class:active={activeHealthFilter === 'metafiles'}
-    on:click={() => toggleHealthFilter('metafiles')}
-  >
-    Missing Metafiles ({scanningSidecars ? '…' : missingMetafiles.length})
-  </button>
   <button
     type="button"
     class="audit-health-pill"
     class:active={activeHealthFilter === 'quality'}
     on:click={() => toggleHealthFilter('quality')}
   >
-    Unknown Quality ({noQualityEntries.length})
+    Quality {combinedQualityEntries.length}
+  </button>
+  <button
+    type="button"
+    class="audit-health-pill"
+    class:active={activeHealthFilter === 'metafiles'}
+    on:click={() => toggleHealthFilter('metafiles')}
+  >
+    Metafiles {scanningSidecars ? '…' : missingMetafiles.length}
   </button>
   <button
     type="button"
@@ -359,7 +492,15 @@
     class:active={activeHealthFilter === 'imdb'}
     on:click={() => toggleHealthFilter('imdb')}
   >
-    Unmatched ({noImdbEntries.length})
+    IMDb {noImdbEntries.length}
+  </button>
+  <button
+    type="button"
+    class="audit-health-pill"
+    class:active={activeHealthFilter === 'keywords'}
+    on:click={() => toggleHealthFilter('keywords')}
+  >
+    Keywords {noKeywordsEntries.length}
   </button>
   <button
     type="button"
@@ -367,7 +508,15 @@
     class:active={activeHealthFilter === 'tv'}
     on:click={() => toggleHealthFilter('tv')}
   >
-    Missing Episodes ({incompleteTvEntries.length})
+    Episodes {incompleteTvEntries.length}
+  </button>
+  <button
+    type="button"
+    class="audit-health-pill"
+    class:active={activeHealthFilter === 'duplicates'}
+    on:click={() => toggleHealthFilter('duplicates')}
+  >
+    Duplicates {duplicateEntries.length}
   </button>
 
   <div style="margin-left: auto; display: inline-flex; align-items: center; gap: 6px;">
@@ -379,7 +528,7 @@
         on:click={() => { confirmRescan = true; resetToAuditHome(); }}
       >
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
-        <span>Rescan Library</span>
+        <span>Library</span>
       </button>
     {:else}
       <button
@@ -405,20 +554,220 @@
       on:click={() => { resetToAuditHome(); onExportJson?.(); }}
     >
       <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-      <span>Export JSON</span>
+      <span>JSON</span>
     </button>
   </div>
 </div>
 {/if}
 
-{#if activeHealthFilter}
+{#if activeHealthFilter === 'stats'}
+  <section class="staged-section">
+    <div class="section-bar">
+      <h2>Statistics <span class="count">({databaseEntries.length} listed · {ownedCount} available)</span></h2>
+      {#if selectedStatsTags.length > 0}
+        <div style="display: inline-flex; align-items: center; gap: 8px;">
+          <button type="button" class="btn-primary" on:click={() => { const q = `[${selectedStatsTags.join(', ')}]`; selectedStatsTags = []; onFilterCatalog?.(q, false); }}>
+            Browse Selected {selectedStatsTags.length}
+          </button>
+          <button type="button" class="btn-text" on:click={() => { selectedStatsTags = []; }}>Clear</button>
+        </div>
+      {/if}
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; align-items: start; margin-bottom: 24px;">
+      <div>
+        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px;">
+          <h3 style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: #555; margin: 0;">Directors</h3>
+          <span class="muted mono" style="font-size: 0.74rem;">Listed / Avail</span>
+        </div>
+        <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
+          {#each directorStats as row}
+            <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
+              <button type="button" class="person-link" style="text-align: left;" on:click={() => onFilterCatalog?.(row.name)}>{row.name}</button>
+              <span class="mono">{row.listed} / {row.available}</span>
+            </li>
+          {/each}
+        </ul>
+      </div>
+
+      <div>
+        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px;">
+          <h3 style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: #555; margin: 0;">Years</h3>
+          <span class="muted mono" style="font-size: 0.74rem;">Listed / Avail</span>
+        </div>
+        <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
+          {#each visibleYearStats as row}
+            <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
+              <button type="button" class="person-link mono" style="text-align: left;" on:click={() => onFilterCatalog?.(`(${row.name})`)}>{row.name}</button>
+              <span class="mono">{row.listed} / {row.available}</span>
+            </li>
+          {/each}
+        </ul>
+      </div>
+
+      <div>
+        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px;">
+          <h3 style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: #555; margin: 0;">Cast</h3>
+          <span class="muted mono" style="font-size: 0.74rem;">Listed / Avail</span>
+        </div>
+        <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
+          {#each castStats as row}
+            <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
+              <button type="button" class="person-link" style="text-align: left;" on:click={() => onFilterCatalog?.(row.name)}>{row.name}</button>
+              <span class="mono">{row.listed} / {row.available}</span>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    </div>
+
+    <div>
+      <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px;">
+        <h3 style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: #555; margin: 0;">Tags &amp; Keywords {allTagStats.length}</h3>
+        <span class="muted" style="font-size: 0.78rem;">Black = personal · Grey = TMDb · Dashed = Extended · Click to multi-select</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+        {#each allTagStats as row}
+          {@const isSelected = selectedStatsTags.some(t => t.toLowerCase() === row.name.toLowerCase())}
+          <button
+            type="button"
+            class="tax-pill"
+            style="cursor: pointer; {isSelected ? 'background: #111; color: #fffff8; border: 1px solid #111;' : row.kind === 'local' ? 'color: #111; border: 1px solid #111;' : row.kind === 'extended' ? 'color: #7a7568; border: 1px dashed #9e998b;' : 'color: #7a7568; border: 1px solid #c8c4b8;'}"
+            on:click={() => toggleStatsTag(row.name)}
+          >{row.name} <strong>{row.count}</strong></button>
+        {/each}
+      </div>
+    </div>
+  </section>
+{:else if activeHealthFilter}
   <section class="staged-section">
     <div class="section-bar">
       <h2>{activeHealthList.length} {activeHealthLabel}</h2>
       <div class="g-st-133d27" style="display: flex; align-items: center; gap: 8px;">
-        {#if activeHealthFilter === 'imdb'}
+        {#if activeHealthFilter === 'quality'}
+          {#if metadataRetryMessage}
+            <span style="font-size: 0.85rem; color: #2b7a3d;">{metadataRetryMessage}</span>
+          {/if}
+          {#if qualityMismatchEntries.length > 0 && onApplyProbedQuality}
+            <button
+              type="button"
+              class="btn-secondary"
+              disabled={fixingAllMismatches || auditingMismatches || detectingQuality}
+              on:click={async () => {
+                if (fixingAllMismatches) return;
+                fixingAllMismatches = true;
+                let fixed = 0;
+                try {
+                  let skipped = 0;
+                  for (const entry of [...qualityMismatchEntries]) {
+                    const res = await onApplyProbedQuality(entry, entry.suggestedQuality);
+                    if (res?.renameSkippedExists) {
+                      skipped += 1;
+                    } else {
+                      qualityMismatchEntries = qualityMismatchEntries.filter(m => m.id !== entry.id);
+                      fixed += 1;
+                    }
+                  }
+                  setAuditMessage(skipped > 0
+                    ? `Updated ${fixed} title(s); skipped ${skipped} because target folder already exists on disk (see Duplicates).`
+                    : `Updated ${fixed} mismatched title(s) to match file resolution.`);
+                } catch (err) {
+                  setAuditMessage(`Mismatch update failed: ${String(err?.message || err)}`);
+                } finally {
+                  fixingAllMismatches = false;
+                }
+              }}
+            >
+              {fixingAllMismatches ? 'Updating…' : `Fix Mismatches (${qualityMismatchEntries.length})`}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn-secondary"
+            disabled={auditingMismatches || detectingQuality}
+            on:click={async () => {
+              if (auditingMismatches || !onAuditQualityMismatches) return;
+              qualityMismatchEntries = [];
+              auditingMismatches = true;
+              mismatchProgressText = 'Checking 0…';
+              try {
+                const res = await onAuditQualityMismatches((done, total, found, newItem) => {
+                  mismatchProgressText = `Checking ${done}/${total} (${found} mismatch)`;
+                  if (newItem && !qualityMismatchEntries.some(m => m.id === newItem.id)) {
+                    qualityMismatchEntries = [...qualityMismatchEntries, newItem];
+                  }
+                });
+                qualityMismatchEntries = res?.mismatches || qualityMismatchEntries;
+                setAuditMessage(`Checked ${res?.checked ?? 0} of ${res?.total ?? 0} title(s)); found ${qualityMismatchEntries.length} mismatch(es).`);
+              } catch (err) {
+                setAuditMessage(`Quality audit failed: ${String(err?.message || err)}`);
+              } finally {
+                auditingMismatches = false;
+                mismatchProgressText = '';
+              }
+            }}
+          >
+            {auditingMismatches ? mismatchProgressText : 'Check All Files'}
+          </button>
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={detectingQuality || auditingMismatches || noQualityEntries.length === 0}
+            on:click={async () => {
+              if (detectingQuality || !onDetectQuality) return;
+              detectingQuality = true;
+              qualityProgressText = 'Probing 0/' + noQualityEntries.length + '…';
+              try {
+                const res = await onDetectQuality((done, total) => {
+                  qualityProgressText = 'Probing ' + done + '/' + total + '…';
+                });
+                setAuditMessage(res?.updated > 0
+                  ? `Detected quality for ${res.updated} of ${res.checked} title(s).`
+                  : `Checked ${res?.checked ?? 0} title(s)); could not read video resolution.`);
+              } catch (err) {
+                setAuditMessage(`Quality probe failed: ${String(err?.message || err)}`);
+              } finally {
+                detectingQuality = false;
+                qualityProgressText = '';
+              }
+            }}
+          >
+            {detectingQuality ? qualityProgressText : `Detect Unknown (${noQualityEntries.length})`}
+          </button>
+        {:else if activeHealthFilter === 'imdb'}
           <button type="button" class="btn-primary" disabled={retryingMetadata} on:click={retryMissingMetadata}>
             {retryingMetadata ? 'Retrying Metadata…' : 'Retry Metadata Lookups'}
+          </button>
+        {:else if activeHealthFilter === 'keywords'}
+          {#if metadataRetryMessage}
+            <span style="font-size: 0.85rem; color: #2b7a3d;">{metadataRetryMessage}</span>
+          {/if}
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={fetchingKeywords || noKeywordsEntries.length === 0}
+            on:click={async () => {
+              if (fetchingKeywords || !onBackfillKeywords) return;
+              fetchingKeywords = true;
+              keywordProgressText = 'Fetching 0/' + noKeywordsEntries.length + '…';
+              try {
+                const res = await onBackfillKeywords((done, total, _patch, currentTitle) => {
+                  keywordProgressText = currentTitle
+                    ? `Fetching ${done}/${total}: ${currentTitle}…`
+                    : `Fetching ${done}/${total}…`;
+                });
+                setAuditMessage(res?.updated > 0
+                  ? `Fetched TMDb + IMDb keywords for ${res.updated} of ${res.checked} title(s).`
+                  : `Checked ${res?.checked ?? 0} title(s); ${res?.emptyOnTmdb ?? 0} had no keywords on TMDb or IMDb.`);
+              } catch (err) {
+                setAuditMessage(`Keyword fetch failed: ${String(err?.message || err)}`);
+              } finally {
+                fetchingKeywords = false;
+                keywordProgressText = '';
+              }
+            }}
+          >
+            {fetchingKeywords ? keywordProgressText : 'Fetch Keywords'}
           </button>
         {:else if activeHealthFilter === 'metafiles'}
           {#if missingSidecars.length > 0}
@@ -465,16 +814,48 @@
     {/if}
     {#if activeHealthList.length > 0}
       <div class="grid-3">
-        {#each activeHealthList as item (item.id || item.folder_name)}
+        {#each activeHealthList.slice(0, healthDisplayLimit) as item, idx (`${item.id ?? ''}:${item.folder_name ?? ''}:${idx}`)}
           <LoggedCard
             {item}
             auditIconTitle={true}
+            showFolderPath={activeHealthFilter === 'duplicates'}
+            probeTitle={item.suggestedQuality ? `Apply detected quality (${item.suggestedQuality}) to DB & folder` : 'Probe video resolution from file'}
+            statusNote={activeHealthFilter === 'quality' && item.probedRes
+              ? `DB: ${item.quality || 'none'} · Folder: ${item.folderRes} → File: ${item.probedRes} (${item.probedWidth}×${item.probedHeight})`
+              : activeHealthFilter === 'duplicates' && item.folder_name && duplicateEntries.filter(d => d.folder_name === item.folder_name).length > 1
+                ? 'Duplicate folder across library roots (removing deletes this copy to /deleted/)'
+                : ''}
             onDrive={diskFolders.includes(item.folder_name)}
             results={Reflect.get(searchResults, `db:${item.folder_name}`)}
             onLookup={(t, y, d, m) => onLookup(`db:${item.folder_name}`, t, y, d, m)}
             onWikiLookup={(t, y, d) => onWikiLookup?.(`db:${item.folder_name}`, t, y, d)}
             onSelect={(m) => updateHealthEntry(item, m)}
-            onDelete={() => onDeleteLogged(item.folder_name)}
+            onProbeQuality={onProbeSingleQuality ? async (entry) => {
+              if (entry.probedRes && entry.suggestedQuality && onApplyProbedQuality) {
+                const applied = await onApplyProbedQuality(entry, entry.suggestedQuality);
+                if (applied?.renameSkippedExists) {
+                  setAuditMessage(`Skipped "${entry.title}": folder "${applied.candidateFolder}" already exists on disk (see Duplicates).`);
+                } else {
+                  qualityMismatchEntries = qualityMismatchEntries.filter(m => m.id !== entry.id);
+                  setAuditMessage(`Updated "${entry.title}" to ${entry.suggestedQuality} (DB & folder).`);
+                }
+              } else {
+                try {
+                  const res = await onProbeSingleQuality(entry);
+                  if (res?.quality && !res?.renameSkippedExists) {
+                    qualityMismatchEntries = qualityMismatchEntries.filter(m => m.id !== entry.id);
+                  }
+                  setAuditMessage(res?.renameSkippedExists
+                    ? `Skipped "${entry.title}": folder "${res.candidateFolder}" already exists on disk (see Duplicates).`
+                    : res?.quality
+                      ? `Detected ${res.quality} (${res.width}×${res.height}) from ${res.file || entry.title}.`
+                      : `Could not read video dimensions for "${entry.title}" (${res?.file || 'no video file found'}).`);
+                } catch (err) {
+                  setAuditMessage(`Probe failed: ${String(err?.message || err)}`);
+                }
+              }
+            } : null}
+            onDelete={() => onDeleteLogged(item.folder_name, item.id)}
             {onPersonClick}
             {onSaveTags}
             {onOpenMovie}
@@ -492,6 +873,7 @@
   <BulkWantedModal
     {databaseEntries}
     {diskFolders}
+    {onWatchStatus}
     onClose={onToggleBulk}
     onComplete={async (count) => {
       await onAudit?.(count);
@@ -519,7 +901,7 @@
           results={Reflect.get(searchResults, item.key)}
           onLookup={() => onLookup(item.key)}
           onLookupMore={(nextLimit) => onLookupMore?.(item.key, nextLimit)}
-          onRemove={() => { importQueue = importQueue.filter(q => q.key !== item.key); }}
+          onRemove={() => onRemoveImport?.(item.key)}
           onWikiLookup={() => onWikiLookup(item.key)}
           onSelect={(m) => onSelect(item.key, m)}
           onSave={() => onSave(item)}
@@ -580,7 +962,7 @@
 </div>
 {/if}
 
-{#if showRecentActivity}
+{#if !showBulkForm && importQueue.length === 0 && !activeHealthFilter}
 <section class="activity-log-section">
   <div class="section-bar">
     <h2>Recent Activity <span class="count">({activityEntries.length})</span></h2>
@@ -618,7 +1000,7 @@
             <span class="activity-title">{log.title}</span>
           {/if}
           {#if log.detail}
-            <span class="muted">({log.detail})</span>
+            <span style="color: #666; font-style: normal;">{String(log.detail || '').replace(/^\((.*)\)$/, '$1').replace(/\s+\((host|client)\)$/i, ' · $1')}</span>
           {/if}
           {#if log.undo_payload && onUndoActivity}
             <button

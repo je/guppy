@@ -421,7 +421,7 @@ export async function loadActivityLog(limit = 40) {
 const libraryEntryColumns = [
   'id', 'folder_name', 'title', 'year', 'quality', 'imdb_id', 'imdb_id_source', 'poster_url', 'director',
   'cast_list', 'overview', 'status', 'tags', 'clips', 'watch_status', 'media_type',
-  'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres'
+  'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres', 'tmdb_keywords', 'imdb_keywords', 'collected_at', 'tmdb_synced_at', 'imdb_keywords_synced_at'
 ];
 
 function matchesLibraryEntry(row, expected) {
@@ -554,6 +554,32 @@ export async function undoActivity(activityId) {
   await db.execute(`UPDATE activity_log SET undo_payload = '' WHERE id = ?`, [Number(activityId)]);
   await logActivity(`Undid ${log.action}`, log.title, undoDetail);
   return true;
+}
+
+export async function recordStatusChange(db, { folder_name, title = '', event_type, old_value = '', new_value = '' }) {
+  if (!folder_name || !event_type) return;
+  if (String(old_value || '') === String(new_value || '')) return;
+  await db.execute(
+    `INSERT INTO status_history (folder_name, title, event_type, old_value, new_value) VALUES (?, ?, ?, ?, ?)`,
+    [folder_name, title, event_type, String(old_value || ''), String(new_value || '')]
+  );
+}
+
+export async function loadStatusHistory(folderName = '', limit = 100) {
+  const db = await initDb();
+  const safeLimit = Number(limit) || 100;
+  if (folderName) {
+    return await db.select(
+      `SELECT id, folder_name, title, event_type, old_value, new_value, changed_at
+       FROM status_history WHERE folder_name = ? ORDER BY id DESC LIMIT ?`,
+      [folderName, safeLimit]
+    );
+  }
+  return await db.select(
+    `SELECT id, folder_name, title, event_type, old_value, new_value, changed_at
+     FROM status_history ORDER BY id DESC LIMIT ?`,
+    [safeLimit]
+  );
 }
 
 export async function clearActivityLog() {
@@ -705,7 +731,7 @@ export async function fetchEnrichedMovie(movie) {
   const path = ["3", "movie", movie.id].join("/");
   const url = new URL(`https://${host}/${path}`);
   url.searchParams.set("api_key", TMDB_API_KEY);
-  url.searchParams.set("append_to_response", "credits,external_ids");
+  url.searchParams.set("append_to_response", "credits,external_ids,keywords");
 
   const res = await tauriFetch(url.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
   if (!res.ok) throw new Error(`TMDb metadata lookup failed (${res.status}).`);
@@ -715,6 +741,8 @@ export async function fetchEnrichedMovie(movie) {
   const runtime = details.runtime ? String(details.runtime) : '';
   const countries = (details.production_countries || []).map(c => c.name).filter(Boolean).join(', ');
   const genres = (details.genres || []).map(g => g.name).filter(Boolean).join(', ');
+  const rawTmdbKws = details.keywords?.keywords || details.keywords?.results || [];
+  const tmdb_keywords = rawTmdbKws.map(k => k.name).filter(Boolean).join(', ');
   const posterBase = ["https:/", "image.tmdb.org", "t", "p", "w300"].join("/");
   let tmdbExternalImdb = details.external_ids?.imdb_id || details.imdb_id || '';
   tmdbExternalImdb = /^tt\d{6,9}$/i.test(tmdbExternalImdb) ? tmdbExternalImdb.toLowerCase() : '';
@@ -738,6 +766,7 @@ export async function fetchEnrichedMovie(movie) {
     ? { imdb_id: '', imdb_id_source: '', imdb_lookup_status: 'matched', imdb_lookup_error: '' }
     : await lookupImdbTtFallback(movie.title, movie.release_date?.slice(0, 4), directorObj ? directorObj.name : '');
   const imdbId = tmdbExternalImdb || suppliedImdb || fallback.imdb_id;
+  const imdb_keywords = imdbId ? mergeKeywordsCsv(await fetchImdbKeywords(imdbId)) : '';
   const enrichedObj = {
     ...movie,
     title: movie.title,
@@ -752,13 +781,15 @@ export async function fetchEnrichedMovie(movie) {
     overview: details.overview || '',
     runtime,
     countries,
-    genres
+    genres,
+    tmdb_keywords,
+    imdb_keywords
   };
   if (movie?.id) enrichedMovieCache.set(movie.id, enrichedObj);
   return enrichedObj;
 }
 
-export async function searchTmdb(title, year = '', director = '', limit = 8) {
+export async function searchTmdb(title, year = '', director = '', limit = 8, { includeEnrichment = true } = {}) {
   const rawTitle = (title || '').trim();
   const inlineYearMatch = rawTitle.match(/\s*[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]\s*$/);
   const qTitle = inlineYearMatch ? rawTitle.replace(inlineYearMatch.at(0), '').trim() : rawTitle;
@@ -921,10 +952,13 @@ export async function searchTmdb(title, year = '', director = '', limit = 8) {
     overview: m.overview || '',
     director: '',
     cast_list: '',
-    imdb_id: ''
+    imdb_id: '',
+    ...(!includeEnrichment ? { metadata_pending: true } : {})
   }));
 
-  const enriched = await enrichFilmBatch(rawTop).catch(() => rawTop);
+  const enriched = includeEnrichment
+    ? await enrichFilmBatch(rawTop).catch(() => rawTop)
+    : rawTop;
   const finalList = enriched.map((m, idx) => ({
     ...m,
     poster_path: m.poster_path || rawTop[idx]?.poster_path || '',
@@ -966,9 +1000,14 @@ export async function saveToLibrary(item, entry) {
     await mkdir(destFolder, { recursive: true });
     await rename(item.sourcePath, `${destFolder}/${item.name}`);
   }
+  const prevImportRows = await db.select(
+    `SELECT status, watch_status FROM wishlist_videos WHERE folder_name = ?`,
+    [cleanFolderName]
+  );
+  const prevImport = prevImportRows.at(0);
   await db.execute(
-    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, imdb_id, imdb_id_source, poster_url, director, cast_list, overview, tags, clips, runtime, countries, genres, watch_status, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'owned')`,
+    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, imdb_id, imdb_id_source, poster_url, director, cast_list, overview, tags, clips, runtime, countries, genres, tmdb_keywords, watch_status, status, collected_at, tmdb_synced_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'owned', datetime('now', 'localtime'), datetime('now', 'localtime'))`,
     [
       cleanFolderName,
       entry.title.trim(),
@@ -985,9 +1024,26 @@ export async function saveToLibrary(item, entry) {
       String(entry.runtime || "").trim(),
       String(entry.countries || "").trim(),
       String(entry.genres || "").trim(),
+      String(entry.tmdb_keywords || "").trim(),
       entry.watch_status || ""
     ]
   );
+  await recordStatusChange(db, {
+    folder_name: cleanFolderName,
+    title: entry.title.trim(),
+    event_type: 'availability',
+    old_value: prevImport?.status || 'unstaged',
+    new_value: 'owned'
+  });
+  if (entry.watch_status) {
+    await recordStatusChange(db, {
+      folder_name: cleanFolderName,
+      title: entry.title.trim(),
+      event_type: 'watch_status',
+      old_value: prevImport?.watch_status || '',
+      new_value: entry.watch_status
+    });
+  }
   await writeJellyfinSidecars(destFolder, entry);
   await logActivity("Imported Movie", entry.title || cleanFolderName, entry.quality || "");
 }
@@ -1090,7 +1146,12 @@ export async function updateExistingMovie(oldFolderName, existing, movie, onDisk
         director: movie.director || full.director || '',
         cast_list: movie.cast_list || full.cast_list || '',
         overview: movie.overview || full.overview || '',
-        poster_url: movie.poster_url || full.poster_url || ''
+        poster_url: movie.poster_url || full.poster_url || '',
+        runtime: movie.runtime || full.runtime || '',
+        countries: movie.countries || full.countries || '',
+        genres: movie.genres || full.genres || '',
+        tmdb_keywords: movie.tmdb_keywords || full.tmdb_keywords || '',
+        imdb_keywords: movie.imdb_keywords || full.imdb_keywords || ''
       };
     } catch (err) {
       metadataError = String(err?.message || err);
@@ -1134,8 +1195,8 @@ export async function updateExistingMovie(oldFolderName, existing, movie, onDisk
     }
   }
   const updateResult = await db.execute(
-    `UPDATE wishlist_videos SET folder_name=?, title=?, year=COALESCE(NULLIF(?,''),year), imdb_id=?, poster_url=?, director=?, cast_list=?, overview=?, runtime=COALESCE(NULLIF(?,''),runtime), countries=COALESCE(NULLIF(?,''),countries), genres=COALESCE(NULLIF(?,''),genres), tmdb_id=COALESCE(NULLIF(?,0),tmdb_id), imdb_id_source=? WHERE folder_name=?`,
-    [newFolderName, enriched.title, year, finalImdb, enriched.poster_url || '', enriched.director || '', enriched.cast_list || '', enriched.overview || '', enriched.runtime || '', enriched.countries || '', enriched.genres || '', tmdbId, finalImdbSource, oldFolderName]
+    `UPDATE wishlist_videos SET folder_name=?, title=?, year=COALESCE(NULLIF(?,''),year), imdb_id=?, poster_url=?, director=?, cast_list=?, overview=?, runtime=COALESCE(NULLIF(?,''),runtime), countries=COALESCE(NULLIF(?,''),countries), genres=COALESCE(NULLIF(?,''),genres), tmdb_keywords=COALESCE(NULLIF(?,''),tmdb_keywords), imdb_keywords=COALESCE(NULLIF(?,''),imdb_keywords), tmdb_synced_at=datetime('now', 'localtime'), imdb_keywords_synced_at=CASE WHEN NULLIF(?,'') IS NOT NULL THEN datetime('now', 'localtime') ELSE imdb_keywords_synced_at END, tmdb_id=COALESCE(NULLIF(?,0),tmdb_id), imdb_id_source=? WHERE folder_name=?`,
+    [newFolderName, enriched.title, year, finalImdb, enriched.poster_url || '', enriched.director || '', enriched.cast_list || '', enriched.overview || '', enriched.runtime || '', enriched.countries || '', enriched.genres || '', enriched.tmdb_keywords || '', enriched.imdb_keywords || '', enriched.imdb_keywords || '', tmdbId, finalImdbSource, oldFolderName]
   );
   const rowsAffected = updateResult?.changes ?? updateResult?.rowsAffected;
   if (rowsAffected === 0) throw new Error(`Catalog entry "${oldFolderName}" was not updated.`);
@@ -1784,9 +1845,21 @@ async function writeEntrySidecars(entry) {
 }
 
 export async function scanMissingSidecarsOnDisk(databaseEntries, diskFolders) {
+  const diskSet = new Set(diskFolders || []);
   const onDiskEntries = (databaseEntries || []).filter(
-    e => e.folder_name && diskFolders.includes(e.folder_name)
+    e => e.folder_name && diskSet.has(e.folder_name)
   );
+  if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__ && onDiskEntries.length > 0) {
+    try {
+      const pathMap = new Map(onDiskEntries.map(e => [`${getMediaRoot(e)}/${e.folder_name}`, e]));
+      const missingPaths = await window.__TAURI_INTERNALS__.invoke('find_missing_sidecar_folders', {
+        folderPaths: [...pathMap.keys()]
+      });
+      if (Array.isArray(missingPaths)) {
+        return missingPaths.map(p => pathMap.get(p)).filter(Boolean);
+      }
+    } catch (_) {}
+  }
   const missing = [];
 
   for (let i = 0; i < onDiskEntries.length; i += 10) {
@@ -1977,6 +2050,120 @@ export async function fetchMovieDetails(movie) {
 }
 
 
+const KNOWN_COMMA_PLACES = new Set([
+  'london, england', 'london, uk', 'london, united kingdom', 'paris, france', 'rome, italy', 'berlin, germany',
+  'madrid, spain', 'tokyo, japan', 'hong kong, china', 'toronto, canada', 'montreal, canada', 'vancouver, canada',
+  'sydney, australia', 'melbourne, australia', 'dublin, ireland', 'edinburgh, scotland', 'glasgow, scotland',
+  'amsterdam, netherlands', 'brussels, belgium', 'vienna, austria', 'zurich, switzerland', 'stockholm, sweden',
+  'oslo, norway', 'copenhagen, denmark', 'warsaw, poland', 'athens, greece', 'istanbul, turkey', 'cairo, egypt',
+  'jerusalem, israel', 'tel aviv, israel', 'seoul, south korea', 'taipei, taiwan', 'bangkok, thailand',
+  'buenos aires, argentina', 'santiago, chile', 'mexico city, mexico', 'havana, cuba', 'johannesburg, south africa',
+  'washington, d.c.', 'washington, dc', 'new york, new york', 'new york, ny', 'los angeles, california', 'los angeles, ca',
+  'san francisco, california', 'san francisco, ca', 'chicago, illinois', 'chicago, il', 'boston, massachusetts', 'boston, ma',
+  'philadelphia, pennsylvania', 'philadelphia, pa', 'miami, florida', 'miami, fl', 'dallas, texas', 'houston, texas',
+  'austin, texas', 'seattle, washington', 'portland, oregon', 'denver, colorado', 'phoenix, arizona',
+  'las vegas, nevada', 'new orleans, louisiana', 'atlanta, georgia', 'detroit, michigan', 'baltimore, maryland'
+]);
+
+export function splitTagsList(raw) {
+  const parts = String(raw || '').split(',').map(s => s.trim()).filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    if (out.length > 0 && KNOWN_COMMA_PLACES.has(`${out[out.length - 1]}, ${part}`.toLowerCase())) {
+      out[out.length - 1] = `${out[out.length - 1]}, ${part}`;
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+export function mergeKeywordsCsv(...sources) {
+  const seen = new Set();
+  const out = [];
+  for (const src of sources) {
+    const list = Array.isArray(src)
+      ? src
+      : splitTagsList(src);
+    for (const raw of list) {
+      const clean = String(raw || '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out.join(', ');
+}
+
+export async function fetchImdbKeywords(imdbId) {
+  const cleanId = String(imdbId || '').trim().toLowerCase();
+  if (!/^tt\d{6,9}$/.test(cleanId)) return [];
+  const found = [];
+  const seen = new Set();
+  const pushKw = (raw) => {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (!clean || clean.length > 60 || seen.has(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+
+  try {
+    const apiBase = GUPPY_CONFIG.wikidataApiBase;
+    const srUrl = new URL(apiBase);
+    srUrl.searchParams.set('action', 'query');
+    srUrl.searchParams.set('list', 'search');
+    srUrl.searchParams.set('srsearch', `haswbstatement:P345=${cleanId}`);
+    srUrl.searchParams.set('srlimit', '3');
+    srUrl.searchParams.set('format', 'json');
+    const srRes = await tauriFetch(srUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+    if (srRes.ok) {
+      const srData = await srRes.json().catch(() => null);
+      const qIds = (srData?.query?.search || []).map(s => s.title).filter(Boolean);
+      if (qIds.length > 0) {
+        const entUrl = new URL(apiBase);
+        entUrl.searchParams.set('action', 'wbgetentities');
+        entUrl.searchParams.set('ids', qIds.join('|'));
+        entUrl.searchParams.set('props', 'claims');
+        entUrl.searchParams.set('format', 'json');
+        const entRes = await tauriFetch(entUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+        if (entRes.ok) {
+          const entData = await entRes.json().catch(() => null);
+          const propIds = new Set();
+          for (const qId of qIds) {
+            const claims = entData?.entities?.[qId]?.claims || {};
+            for (const prop of ['P921', 'P840', 'P136', 'P135']) {
+              for (const st of claims[prop] || []) {
+                const targetId = st?.mainsnak?.datavalue?.value?.id;
+                if (targetId) propIds.add(targetId);
+              }
+            }
+          }
+          const targetList = [...propIds].slice(0, 45);
+          if (targetList.length > 0) {
+            const lblUrl = new URL(apiBase);
+            lblUrl.searchParams.set('action', 'wbgetentities');
+            lblUrl.searchParams.set('ids', targetList.join('|'));
+            lblUrl.searchParams.set('props', 'labels');
+            lblUrl.searchParams.set('languages', 'en');
+            lblUrl.searchParams.set('format', 'json');
+            const lblRes = await tauriFetch(lblUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+            if (lblRes.ok) {
+              const lblData = await lblRes.json().catch(() => null);
+              for (const tid of targetList) {
+                pushKw(lblData?.entities?.[tid]?.labels?.en?.value);
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return found;
+}
+
 export async function fetchMovieKeywords(movie) {
   const isTv = movie?.media_type === 'tv';
   const kind = isTv ? 'tv' : 'movie';
@@ -1993,7 +2180,6 @@ export async function fetchMovieKeywords(movie) {
   const kwData = kwRes.ok ? await kwRes.json().catch(() => ({})) : {};
 
   const genres = (details.genres || []).map(g => g.name.toLowerCase());
-  // TMDb uses `keywords` for movies and `results` for TV shows
   const rawKeywords = kwData.keywords || kwData.results || [];
   const keywords = rawKeywords.map(k => k.name.toLowerCase());
 
@@ -2012,9 +2198,39 @@ export async function getMovieFolderFiles(folderName, root = THE_MOVIES_ROOT) {
   }
 }
 
-export async function removeMovieFromLibrary(folderName, isOnDisk = false) {
+export async function removeMovieFromLibrary(folderName, isOnDisk = false, targetId = null) {
   const db = await initDb();
   const rows = await db.select("SELECT * FROM wishlist_videos WHERE folder_name = ?", [folderName]);
+  if (rows.length > 1) {
+    const victim = (targetId != null ? rows.find(r => r.id === targetId) : null) || rows.at(-1);
+    const kept = rows.find(r => r.id !== victim.id) || rows.at(0);
+    const victimRoot = getMediaRoot(victim);
+    const keptRoot = getMediaRoot(kept);
+    const victimPath = `${victimRoot}/${folderName}`;
+    let movedTrashPath = '';
+    if (isOnDisk && folderName && victimRoot !== keptRoot && await exists(victimPath).catch(() => false)) {
+      try { await mkdir(DELETED_ROOT, { recursive: true }); } catch (_) {}
+      let destPath = `${DELETED_ROOT}/${folderName}`;
+      try {
+        const existingDeleted = await readDir(DELETED_ROOT);
+        if (existingDeleted.some(e => e.name === folderName)) {
+          destPath = `${DELETED_ROOT}/${folderName} (${Date.now()})`;
+        }
+      } catch (_) {}
+      await rename(victimPath, destPath);
+      movedTrashPath = destPath;
+    }
+    await db.execute("DELETE FROM wishlist_videos WHERE id = ?", [victim.id]);
+    const cleanLabel = victim?.title
+      ? (victim.media_type === 'tv' && victim.season_number ? `${victim.title} · Season ${victim.season_number}` : victim.title)
+      : folderName;
+    return await logActivity(
+      movedTrashPath ? 'Removed' : 'Removed Duplicate Entry',
+      cleanLabel,
+      victim?.year ? String(victim.year) : '',
+      { type: 'restore-entry', entry: victim, sourcePath: movedTrashPath ? victimPath : '', trashPath: movedTrashPath }
+    );
+  }
   const info = rows.at(0);
   const rootDir = getMediaRoot(rows.at(0) || {});
   const candidatePaths = [rootDir, THE_MOVIES_ROOT, TV_ROOT, MEDIA_ROOT].map(r => `${r}/${folderName}`);
@@ -2067,6 +2283,13 @@ export async function updateMovieWatchStatus(folderName, watchStatus) {
     `UPDATE wishlist_videos SET watch_status = ? WHERE folder_name = ?`,
     [nextStatus, folderName]
   );
+  await recordStatusChange(db, {
+    folder_name: folderName,
+    title: prev?.title || folderName,
+    event_type: 'watch_status',
+    old_value: prev?.watch_status || '',
+    new_value: nextStatus
+  });
   const label = prev ? `${prev.title}${prev.year ? ` (${prev.year})` : ''}` : folderName;
   return await logActivity(
     'Watch Status',
@@ -2107,12 +2330,17 @@ export async function searchUniversal(query) {
     const d = await fetchJson(u);
     return (d.results || []).find(r => r.name?.toLowerCase() === kw.toLowerCase())?.id || d.results?.at(0)?.id || null;
   }))).filter(Boolean);
+  const hasStructuredConstraint = kws.length > 0 || (y1 !== null && y2 !== null);
   let pData = { results: [] }, mData = { results: [] }, tData = { results: [] };
   if (q) {
     const mk = (p) => { const u = new URL(`https://${host}/3/search/${p}`); u.searchParams.set('api_key', TMDB_API_KEY); u.searchParams.set('query', q); u.searchParams.set('include_adult', adultFlag); return u; };
     const mu = mk('movie'), tu = mk('tv');
     if (y1 !== null && y1 === y2) { mu.searchParams.set('primary_release_year', String(y1)); tu.searchParams.set('first_air_date_year', String(y1)); }
-    [pData, mData, tData] = await Promise.all([fetchJson(mk('person')), fetchJson(mu), fetchJson(tu)]);
+    if (hasStructuredConstraint) {
+      [mData, tData] = await Promise.all([fetchJson(mu), fetchJson(tu)]);
+    } else {
+      [pData, mData, tData] = await Promise.all([fetchJson(mk('person')), fetchJson(mu), fetchJson(tu)]);
+    }
     if (y1 !== null && y2 !== null) {
       const lo = Math.min(y1, y2), hi = Math.max(y1, y2);
       mData.results = (mData.results || []).filter(m => { const y = +(m.release_date || '').slice(0, 4); return y >= lo && y <= hi; });
@@ -2263,7 +2491,7 @@ export async function searchUniversal(query) {
   return { queryName: q, people, movies, tvShows };
 }
 
-export async function searchTmdbTv(title, year = '') {
+export async function searchTmdbTv(title, year = '', { includeSeasonDetails = true } = {}) {
   const rawInput = (title || '').trim();
   if (!rawInput) return [];
 
@@ -2309,16 +2537,18 @@ export async function searchTmdbTv(title, year = '') {
   return await Promise.all(
     topShows.map(async (show) => {
       let seasons = Array.of(1);
-      try {
-        const dUrl = new URL(`https://${host}/3/tv/${show.id}`);
-        dUrl.searchParams.set("api_key", TMDB_API_KEY);
-        const dRes = await tauriFetch(dUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
-        const dData = await dRes.json();
-        const valid = (dData.seasons || [])
-          .filter(s => Number(s.season_number) > 0)
-          .map(s => Number(s.season_number));
-        if (valid.length > 0) seasons = valid;
-      } catch (_) {}
+      if (includeSeasonDetails) {
+        try {
+          const dUrl = new URL(`https://${host}/3/tv/${show.id}`);
+          dUrl.searchParams.set("api_key", TMDB_API_KEY);
+          const dRes = await tauriFetch(dUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+          const dData = await dRes.json();
+          const valid = (dData.seasons || [])
+            .filter(s => Number(s.season_number) > 0)
+            .map(s => Number(s.season_number));
+          if (valid.length > 0) seasons = valid;
+        } catch (_) {}
+      }
 
       return {
         id: show.id,
@@ -3234,3 +3464,234 @@ export async function getPrimaryVideoExt(item) {
   });
 }
 
+
+export async function backfillMissingTmdbKeywords(onProgress = null) {
+  const db = await initDb();
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN tmdb_keywords TEXT DEFAULT ''`); } catch (_) {}
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN tmdb_synced_at TEXT DEFAULT ''`); } catch (_) {}
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN imdb_keywords TEXT DEFAULT ''`); } catch (_) {}
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN imdb_keywords_synced_at TEXT DEFAULT ''`); } catch (_) {}
+  const rows = await db.select(
+    `SELECT id, folder_name, title, year, media_type, tmdb_id, imdb_id, tmdb_keywords, tmdb_synced_at, imdb_keywords, imdb_keywords_synced_at
+     FROM wishlist_videos
+     WHERE ((tmdb_keywords IS NULL OR TRIM(tmdb_keywords) = '') AND (tmdb_synced_at IS NULL OR TRIM(tmdb_synced_at) = '') AND ((tmdb_id IS NOT NULL AND tmdb_id > 0) OR (imdb_id IS NOT NULL AND TRIM(imdb_id) != '')))
+        OR ((imdb_keywords IS NULL OR TRIM(imdb_keywords) = '') AND (imdb_keywords_synced_at IS NULL OR TRIM(imdb_keywords_synced_at) = '') AND (imdb_id IS NOT NULL AND TRIM(imdb_id) != ''))`
+  );
+  const host = ['api', 'themoviedb', 'org'].join('.');
+  let updated = 0;
+  let emptyOnTmdb = 0;
+  let imdbCallCount = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (onProgress) onProgress(i + 1, rows.length, null, row.title || row.folder_name);
+    try {
+      const needTmdb = (!row.tmdb_keywords || !row.tmdb_keywords.trim()) && (!row.tmdb_synced_at || !row.tmdb_synced_at.trim());
+      const cleanImdb = String(row.imdb_id || '').trim().toLowerCase();
+      const needImdb = Boolean(cleanImdb) && (!row.imdb_keywords || !row.imdb_keywords.trim()) && (!row.imdb_keywords_synced_at || !row.imdb_keywords_synced_at.trim());
+      let tmdbId = Number(row.tmdb_id) || 0;
+      const isTv = row.media_type === 'tv';
+      let tmdbCsv = row.tmdb_keywords || '';
+      let tmdbSynced = row.tmdb_synced_at || '';
+      if (needTmdb) {
+        if (!tmdbId && cleanImdb) {
+          const findUrl = `https://${host}/3/find/${encodeURIComponent(cleanImdb)}?api_key=${encodeURIComponent(TMDB_API_KEY)}&external_source=imdb_id`;
+          const fRes = await tauriFetch(findUrl, { method: 'GET', headers: { Accept: 'application/json' } });
+          if (fRes.ok) {
+            const fData = await fRes.json();
+            const hit = isTv ? (fData.tv_results?.at(0) || fData.movie_results?.at(0)) : (fData.movie_results?.at(0) || fData.tv_results?.at(0));
+            tmdbId = Number(hit?.id) || 0;
+          }
+        }
+        if (tmdbId) {
+          const kind = isTv ? 'tv' : 'movie';
+          const kwUrl = `https://${host}/3/${kind}/${tmdbId}/keywords?api_key=${encodeURIComponent(TMDB_API_KEY)}`;
+          let kRes = await tauriFetch(kwUrl, { method: 'GET', headers: { Accept: 'application/json' } });
+          if (kRes.status === 429) {
+            const retrySec = Math.min(10, Math.max(1, Number(kRes.headers?.get?.('retry-after')) || 2));
+            await new Promise(r => setTimeout(r, retrySec * 1000));
+            kRes = await tauriFetch(kwUrl, { method: 'GET', headers: { Accept: 'application/json' } });
+          }
+          if (kRes.ok) {
+            const kData = await kRes.json();
+            const rawList = kData.keywords || kData.results || [];
+            tmdbCsv = mergeKeywordsCsv(rawList.map(k => k.name));
+            tmdbSynced = new Date().toISOString();
+          }
+        }
+      }
+      let imdbCsv = row.imdb_keywords || '';
+      let imdbSynced = row.imdb_keywords_synced_at || '';
+      if (needImdb) {
+        if (imdbCallCount > 0) await new Promise(r => setTimeout(r, 500));
+        imdbCallCount += 1;
+        const imdbNames = await fetchImdbKeywords(cleanImdb);
+        imdbCsv = mergeKeywordsCsv(imdbNames);
+        imdbSynced = new Date().toISOString();
+      }
+      await db.execute(
+        `UPDATE wishlist_videos SET tmdb_keywords = ?, tmdb_synced_at = ?, imdb_keywords = ?, imdb_keywords_synced_at = ?, tmdb_id = COALESCE(NULLIF(?, 0), tmdb_id) WHERE id = ?`,
+        [tmdbCsv, tmdbSynced, imdbCsv, imdbSynced, tmdbId, row.id]
+      );
+      const gotNew = (needTmdb && Boolean(tmdbCsv)) || (needImdb && Boolean(imdbCsv));
+      if (gotNew) {
+        const addedDetail = mergeKeywordsCsv(needTmdb ? tmdbCsv : '', needImdb ? imdbCsv : '');
+        await logActivity('Fetched Keywords', row.title || row.folder_name, addedDetail);
+      }
+      if (onProgress) onProgress(i + 1, rows.length, { id: row.id, tmdb_keywords: tmdbCsv, tmdb_synced_at: tmdbSynced, imdb_keywords: imdbCsv, imdb_keywords_synced_at: imdbSynced, tmdb_id: tmdbId }, row.title || row.folder_name);
+      if (gotNew) updated += 1;
+      else emptyOnTmdb += 1;
+    } catch (_) {}
+  }
+  return { updated, checked: rows.length, emptyOnTmdb };
+}
+
+export function normalizeQualityResolution(q) {
+  const s = String(q || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('2160') || s === '4k' || s === 'uhd') return '2160p';
+  if (s.includes('1080')) return '1080p';
+  if (s.includes('720')) return '720p';
+  if (s.includes('576')) return '576p';
+  if (s.includes('480')) return '480p';
+  if (s.includes('dvd') || s.includes('vhs') || s.includes('sdtv')) return '480p';
+  return '';
+}
+
+export function mergeSourceWithResolution(existingQuality, detectedRes) {
+  const res = normalizeQualityResolution(detectedRes) || String(detectedRes || '').trim();
+  const cur = String(existingQuality || '').trim();
+  if (!cur || !res) return res || cur;
+  const parts = cur.split('-').map(p => p.trim()).filter(Boolean);
+  const nonRes = parts.filter(p => !/^(480|576|720|1080|2160)p?$/i.test(p) && !/^(4k|uhd)$/i.test(p));
+  return nonRes.length > 0 ? `${nonRes.join('-')}-${res}` : res;
+}
+
+export function formatBytesCompact(b) {
+  const n = Number(b) || 0;
+  if (n <= 0) return '';
+  const gb = n / (1024 ** 3);
+  return gb >= 1 ? `${gb.toFixed(gb >= 10 ? 1 : 2)}GB` : `${Math.round(n / (1024 ** 2))}MB`;
+}
+
+export async function probeVideoPath(fullPath) {
+  if (!fullPath || typeof window === 'undefined' || !window.__TAURI_INTERNALS__) {
+    return { quality: '', width: 0, height: 0, file: '', bytes: 0, sizeText: '' };
+  }
+  const r = await window.__TAURI_INTERNALS__.invoke('probe_video_resolution', { folderPath: fullPath }).catch(() => null);
+  const bytes = Number(r?.bytes || 0);
+  return {
+    quality: r?.quality || '',
+    width: Number(r?.width || 0),
+    height: Number(r?.height || 0),
+    file: r?.file || '',
+    bytes,
+    sizeText: formatBytesCompact(bytes)
+  };
+}
+
+export async function applyProbedQuality(row, nextQuality, { suppressLog = false } = {}) {
+  const db = await initDb();
+  const rootDir = getMediaRoot(row);
+  const folderPath = `${rootDir}/${row.folder_name}`;
+  let nextFolderName = row.folder_name;
+  if (row.media_type !== 'tv') {
+    let candidateFolder = row.folder_name;
+    if (candidateFolder.includes('[]')) {
+      candidateFolder = candidateFolder.replace('[]', `[${nextQuality}]`);
+    } else if (/\[(?!imdbid-)[^\]]*\]/i.test(candidateFolder)) {
+      candidateFolder = candidateFolder.replace(/\[(?!imdbid-)[^\]]*\]/i, `[${nextQuality}]`);
+    } else if (/\s*\[imdbid-/i.test(candidateFolder)) {
+      candidateFolder = candidateFolder.replace(/\s*\[imdbid-/i, ` [${nextQuality}] [imdbid-`);
+    } else {
+      candidateFolder = `${candidateFolder} [${nextQuality}]`;
+    }
+    const newPath = `${rootDir}/${candidateFolder}`;
+    if (candidateFolder !== row.folder_name) {
+      if (!(await exists(newPath).catch(() => false))) {
+        await rename(folderPath, newPath);
+        nextFolderName = candidateFolder;
+      } else {
+        return { quality: row.quality || '', folder_name: row.folder_name, renameSkippedExists: true, candidateFolder };
+      }
+    }
+  }
+  await db.execute(
+    `UPDATE wishlist_videos SET quality = ?, folder_name = ? WHERE id = ?`,
+    [nextQuality, nextFolderName, row.id]
+  );
+  if (row.media_type !== 'tv') {
+    await writeJellyfinSidecars(`${rootDir}/${nextFolderName}`, { ...row, quality: nextQuality, folder_name: nextFolderName });
+  }
+  if (!suppressLog) {
+    await logActivity('Detected Video Quality', row.title || nextFolderName, nextQuality);
+  }
+  return { quality: nextQuality, folder_name: nextFolderName, renameSkippedExists: false };
+}
+
+export async function probeItemQuality(row, { suppressLog = false } = {}) {
+  const rootDir = getMediaRoot(row);
+  const probed = await probeVideoPath(`${rootDir}/${row.folder_name}`);
+  if (!probed?.quality) return { ...probed, applied: false };
+  const nextQuality = mergeSourceWithResolution(row.quality, probed.quality);
+  const res = await applyProbedQuality(row, nextQuality, { suppressLog });
+  return { ...probed, quality: nextQuality, ...res, applied: !res.renameSkippedExists };
+}
+
+export async function auditAllQualityMismatches(entries, onProgress = null) {
+  const ownedMovies = (entries || []).filter(i => i.status !== 'wanted' && (i.media_type || 'movie') === 'movie' && i.folder_name);
+  const mismatches = [];
+  for (let i = 0; i < ownedMovies.length; i++) {
+    const item = ownedMovies[i];
+    if (onProgress) onProgress(i + 1, ownedMovies.length);
+    const probed = await probeVideoPath(`${getMediaRoot(item)}/${item.folder_name}`);
+    if (!probed?.quality) continue;
+    const folderQual = extractQuality(item.folder_name);
+    const folderRes = normalizeQualityResolution(folderQual);
+    const dbRes = normalizeQualityResolution(item.quality);
+    const probedRes = normalizeQualityResolution(probed.quality);
+    if (!probedRes) continue;
+    if ((folderRes && folderRes !== probedRes) || (dbRes && dbRes !== probedRes) || (!folderRes && !dbRes)) {
+      mismatches.push({
+        ...item,
+        folderRes: folderQual || 'none',
+        probedRes,
+        probedWidth: probed.width,
+        probedHeight: probed.height,
+        suggestedQuality: mergeSourceWithResolution(item.quality || folderQual, probedRes)
+      });
+    }
+  }
+  return mismatches;
+}
+
+export async function detectMissingQualities(entries, onProgress = null) {
+  const missing = (entries || []).filter(i => i.status !== 'wanted' && (i.media_type || 'movie') === 'movie' && i.folder_name && (!i.quality || !i.quality.trim()));
+  let updated = 0;
+  for (let i = 0; i < missing.length; i++) {
+    const item = missing[i];
+    if (onProgress) onProgress(i + 1, missing.length);
+    const res = await probeItemQuality(item, { suppressLog: true }).catch(() => null);
+    if (res?.applied) updated += 1;
+  }
+  if (updated > 0) {
+    await logActivity('Detected Video Quality', `${updated} title(s)`, '');
+  }
+  return { updated, checked: missing.length };
+}
+
+export async function saveImdbKeywordsForEntry(entry, explicitList = null) {
+  const cleanImdb = String(entry?.imdb_id || '').trim().toLowerCase();
+  if (!explicitList && !/^tt\d{6,9}$/.test(cleanImdb)) return '';
+  const kws = explicitList || await fetchImdbKeywords(cleanImdb);
+  const csv = mergeKeywordsCsv(kws);
+  const db = await initDb();
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN imdb_keywords TEXT DEFAULT ''`); } catch (_) {}
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN imdb_keywords_synced_at TEXT DEFAULT ''`); } catch (_) {}
+  if (entry?.id) {
+    await db.execute(
+      `UPDATE wishlist_videos SET imdb_keywords = ?, imdb_keywords_synced_at = datetime('now', 'localtime') WHERE id = ?`,
+      [csv, entry.id]
+    );
+  }
+  return csv;
+}

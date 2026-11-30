@@ -5,6 +5,7 @@
   export let diskFolders = [];
   export let onClose;
   export let onComplete;
+  export let onWatchStatus;
 
   const posterSmall = ["https:/", "image.tmdb.org", "t", "p", "w154"].join("/");
 
@@ -14,8 +15,6 @@
   let saving = false;
   let defaultWatch = '';
   let defaultMediaType = 'auto';
-
-  $: matchedCount = rows.filter(r => r.selected).length;
 
   function findExistingInCatalog(match) {
     if (!match) return null;
@@ -140,15 +139,15 @@
       return await findTmdbByImdbId(normalizedImdb);
     }
     if (row.isTv) {
-      const tvRes = await searchTmdbTv(qTitle, qYear);
+      const tvRes = await searchTmdbTv(qTitle, qYear, { includeSeasonDetails: false });
       return rankMatches(qTitle, tvRes.map(s => ({ ...s, season_number: row.seasonNumber || 1 })));
     }
 
-    const movieRes = await searchTmdb(qTitle, qYear, qDir);
+    const movieRes = await searchTmdb(qTitle, qYear, qDir, 8, { includeEnrichment: false });
     const rankedMovies = rankMatches(qTitle, movieRes);
     const topMovie = rankedMovies.at(0);
     if (!topMovie || isTitleMismatch(row, topMovie)) {
-      const tvRes = await searchTmdbTv(qTitle, qYear);
+      const tvRes = await searchTmdbTv(qTitle, qYear, { includeSeasonDetails: false });
       if (tvRes.length > 0) {
         const taggedTv = rankMatches(qTitle, tvRes.map(s => ({ ...s, season_number: row.seasonNumber || 1 })));
         return !isTitleMismatch(row, taggedTv.at(0)) ? [...taggedTv, ...rankedMovies] : [...rankedMovies, ...taggedTv];
@@ -163,137 +162,150 @@
     rows = parsed;
     running = true;
 
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows.at(i);
-      rows[i] = { ...row, status: 'searching' };
+    for (const row of parsed) {
+      updateRow(row.key, current => ({ ...current, errorMessage: '', status: 'searching' }));
       try {
         const results = await lookupSingleRow(row);
         const topMatch = results.at(0) || null;
         const existing = findExistingInCatalog(topMatch);
         const mismatch = isTitleMismatch(row, topMatch);
 
-        rows[i] = {
-          ...row,
+        updateRow(row.key, current => ({
+          ...current,
           matches: results,
+          errorMessage: '',
           existingMatch: existing,
           selected: (existing || mismatch) ? null : topMatch,
-          watch_status: existing?.watch_status || row.watch_status || defaultWatch,
+          watch_status: existing ? (existing.watch_status || '') : (current.watch_status || defaultWatch),
           status: results.length > 0 ? 'matched' : 'none'
-        };
-      } catch (_) {
-        rows[i] = { ...row, status: 'error' };
+        }));
+      } catch (err) {
+        updateRow(row.key, current => ({
+          ...current,
+          errorMessage: String(err?.message || err),
+          status: 'error'
+        }));
       }
     }
     running = false;
   }
 
-  function buildRefineQuery(row) {
-    const t = row.title || '';
-    const y = row.year ? ` (${row.year})` : '';
-    const d = row.director ? ` [${row.director}]` : '';
-    return `${t}${y}${d}`.trim();
-  }
-
-  function parseRefineQuery(raw, fallbackRow) {
-    let w = (raw || '').trim();
-    let director = '';
-    w = w.replace(/\[([^\]]+)\]/g, (_, d) => { director = d.trim(); return ' '; });
-    let y1 = null, y2 = null;
-    w = w.replace(/\(\s*((?:19|20)\d{2})(?:\s*[-–]\s*((?:19|20)\d{2}))?\s*\)/g, (_, a, b) => {
-      y1 = Number(a);
-      y2 = b ? Number(b) : Number(a);
-      return ' ';
-    });
-    const title = w.replace(/\s+/g, ' ').trim();
-    return {
-      ...fallbackRow,
-      title,
-      year: y1 !== null && y1 === y2 ? String(y1) : '',
-      yearRange: y1 !== null && y2 !== null ? [Math.min(y1, y2), Math.max(y1, y2)] : null,
-      director
-    };
-  }
-
   async function refineRow(index) {
     const row = rows.at(index);
     if (!row) return;
-    const prevSelected = row.selected || null;
-    const parsed = parseRefineQuery(row.draftQuery ?? buildRefineQuery(row), row);
-    const updatedQuery = { ...parsed, status: 'searching' };
-    rows[index] = updatedQuery;
+    const updatedQuery = {
+      ...row,
+      title: (row.draftTitle ?? row.title).trim(),
+      year: (row.draftYear ?? row.year).trim(),
+      director: (row.draftDirector ?? row.director).trim(),
+      status: 'searching'
+    };
+    updateRow(row.key, current => ({ ...current, ...updatedQuery }));
     try {
-      let results = await lookupSingleRow(updatedQuery);
-      if (parsed.yearRange) {
-        const [lo, hi] = parsed.yearRange;
-        results = results.filter(m => {
-          const y = Number((m.release_date || '').slice(0, 4) || m.year || 0);
-          return !y || (y >= lo && y <= hi);
-        });
-      }
-      if (prevSelected && !results.some(m => String(m.id) === String(prevSelected.id))) {
-        results = [prevSelected, ...results];
-      }
-      const activeMatch = prevSelected || results.at(0) || null;
-      const existing = findExistingInCatalog(activeMatch);
-      const mismatch = !prevSelected && isTitleMismatch(updatedQuery, activeMatch);
-
-      rows[index] = {
-        ...updatedQuery,
-        previewMatch: activeMatch,
+      const results = await lookupSingleRow(updatedQuery);
+      const topMatch = results.at(0) || null;
+      const existing = findExistingInCatalog(topMatch);
+      const mismatch = isTitleMismatch(updatedQuery, topMatch);
+      updateRow(row.key, current => ({
+        ...current,
+        errorMessage: '',
+        previewMatch: null,
         matches: results,
         existingMatch: existing,
-        selected: prevSelected ? prevSelected : ((existing || mismatch) ? null : activeMatch),
-        watch_status: existing?.watch_status || row.watch_status || defaultWatch,
+        selected: (existing || mismatch) ? null : topMatch,
+        watch_status: existing ? (existing.watch_status || '') : (current.watch_status || defaultWatch),
         status: results.length > 0 ? 'matched' : 'none'
-      };
-    } catch (_) {
-      rows[index] = { ...updatedQuery, status: 'error' };
+      }));
+    } catch (err) {
+      updateRow(row.key, current => ({
+        ...current,
+        errorMessage: String(err?.message || err),
+        status: 'error'
+      }));
     }
   }
 
   function setBatchWatch(nextWatch) {
     defaultWatch = nextWatch;
-    rows = rows.map(r => r.existingMatch ? r : { ...r, watch_status: nextWatch });
+    rows = rows.map(r => ({ ...r, watch_status: nextWatch }));
   }
 
   function setRowWatch(key, nextWatch) {
     rows = rows.map(r => r.key === key ? { ...r, watch_status: nextWatch } : r);
   }
 
+  function updateRow(key, update) {
+    rows = rows.map(row => row.key === key ? update(row) : row);
+  }
+
   function removeRow(key) {
     rows = rows.filter(r => r.key !== key);
   }
 
-  async function commitSelected() {
-    const toSave = rows.filter(r => r.selected);
-    if (toSave.length === 0) return;
-    saving = true;
-    let savedCount = 0;
-    try {
-      for (const r of toSave) {
-        if (r.selected.media_type === 'tv') {
-          await saveWantedTvSeason(r.selected, r.selected.season_number || r.seasonNumber || 1, {
-            tags: r.tags || '',
-            watch_status: r.watch_status || ''
-          });
-        } else {
-          await saveWantedMovie({
-            ...r.selected,
-            quality: '',
-            tags: r.tags || '',
-            watch_status: r.watch_status || ''
-          });
-        }
-        savedCount++;
+  function removeProcessedLine(rawLine) {
+    let removed = false;
+    rawText = rawText.split(/\r?\n/).filter(line => {
+      if (!removed && line.trim() === rawLine) {
+        removed = true;
+        return false;
       }
-      rows = [];
-      rawText = '';
-      await onComplete?.(savedCount);
-      onClose?.();
+      return true;
+    }).join('\n');
+  }
+
+  let savingKey = '';
+
+  async function importRow(key) {
+    if (saving || running) return;
+    const row = rows.find(r => r.key === key);
+    if (!row || (!row.existingMatch && !row.selected)) return;
+
+    saving = true;
+    savingKey = key;
+    updateRow(key, current => ({ ...current, actionError: '' }));
+    try {
+      if (row.existingMatch) {
+        if (!onWatchStatus) throw new Error('Watch status updates are unavailable.');
+        const updated = await onWatchStatus(row.existingMatch.folder_name, row.watch_status || '');
+        if (updated === false) throw new Error('Could not save the existing title’s watch status.');
+        removeProcessedLine(row.raw);
+        removeRow(key);
+        try {
+          await onComplete?.(0);
+        } catch (err) {
+          alert(`Watch status was updated, but the catalog could not be refreshed: ${String(err?.message || err)}`);
+        }
+        return;
+      }
+
+      if (row.selected.media_type === 'tv') {
+        await saveWantedTvSeason(row.selected, row.selected.season_number || row.seasonNumber || 1, {
+          tags: row.tags || '',
+          watch_status: row.watch_status || ''
+        });
+      } else {
+        await saveWantedMovie({
+          ...row.selected,
+          quality: '',
+          tags: row.tags || '',
+          watch_status: row.watch_status || ''
+        });
+      }
+      removeProcessedLine(row.raw);
+      removeRow(key);
+      try {
+        await onComplete?.(1);
+      } catch (err) {
+        alert(`Imported "${row.selected.title}", but the catalog could not be refreshed: ${String(err?.message || err)}`);
+      }
     } catch (err) {
-      alert(`Bulk save stopped after ${savedCount} titles: ${err}`);
+      updateRow(key, current => ({
+        ...current,
+        actionError: String(err?.message || err)
+      }));
     } finally {
       saving = false;
+      savingKey = '';
     }
   }
 
@@ -316,7 +328,7 @@
 
 </script>
 
-<section class="bulk-box">
+<section class="bulk-box staged-section">
   <div class="section-bar">
     <h2>Bulk Add to Not Available List</h2>
     <div class="bar-links">
@@ -404,14 +416,6 @@ Better Call Saul Season 6 | drama"
         </button>
       </span>
 
-      <button
-        type="button"
-        class="btn-primary"
-        disabled={saving || running || matchedCount === 0}
-        on:click={commitSelected}
-      >
-        {saving ? 'Saving…' : `Add ${matchedCount} Matched to Not Available`}
-      </button>
     </div>
   </div>
 
@@ -470,7 +474,7 @@ Better Call Saul Season 6 | drama"
             </div>
 
             {#if row.refining}
-              <form class="refine-bar" on:submit|preventDefault={() => refineRow(i)}>
+              <form class="relookup-bar refine-bar" on:submit|preventDefault={() => refineRow(i)}>
                 <button
                   type="button"
                   class="btn-secondary"
@@ -487,9 +491,19 @@ Better Call Saul Season 6 | drama"
                 </button>
                 <input
                   type="text"
-                  style="flex: 1; min-width: 220px;"
-                  placeholder="title (year-year) [director] or tt1234567"
-                  bind:value={rows[i].draftQuery}
+                  placeholder="Title or tt1234567"
+                  bind:value={rows[i].draftTitle}
+                />
+                <input
+                  type="text"
+                  class="g-st-d4da31"
+                  placeholder="Year"
+                  bind:value={rows[i].draftYear}
+                />
+                <input
+                  type="text"
+                  placeholder="Director"
+                  bind:value={rows[i].draftDirector}
                 />
                 <button type="submit" class="btn-primary" disabled={row.status === 'searching'}>
                   {row.status === 'searching' ? '…' : 'Search'}
@@ -522,61 +536,43 @@ Better Call Saul Season 6 | drama"
             {#if row.status === 'searching'}
               <span class="muted">Searching TMDb…</span>
             {:else if row.matches.length > 0}
-              <div style="display: flex; flex-direction: column; gap: 4px; width: 100%; max-height: 210px; overflow-y: auto;">
-                {#if ex}
-                  <span class="tag g-st-e3ec32">Already Logged</span>
-                {/if}
+              <select
+                value={ex ? '' : (row.selected?.id || '')}
+                on:change={(e) => {
+                  const chosen = row.matches.find(m => String(m.id) === e.target.value) || null;
+                  const existing = findExistingInCatalog(chosen);
+                  rows[i] = {
+                    ...row,
+                    previewMatch: chosen,
+                    existingMatch: existing,
+                    selected: existing ? null : chosen,
+                    watch_status: existing ? (existing.watch_status || '') : row.watch_status,
+                    title: chosen ? chosen.title : row.title,
+                    year: chosen ? (chosen.release_date?.slice(0, 4) || String(chosen.year || '') || row.year) : row.year
+                  };
+                }}
+              >
+                <option value="">
+                  {ex ? '— Will Not Import (Already Logged) —' : unconfirmedMismatch ? '— Review Mismatch (Skipped) —' : '— Skip —'}
+                </option>
                 {#each row.matches as m (m.id)}
-                  {@const isChosen = row.selected && String(row.selected.id) === String(m.id)}
-                  {@const mPoster = m.poster_url || (m.poster_path ? posterSmall + m.poster_path : '')}
-                  <button
-                    type="button"
-                    class="candidate-row"
-                    style="display: flex; align-items: center; gap: 8px; text-align: left; width: 100%; padding: 4px 6px; border: 1px solid {isChosen ? '#111' : '#d8d5c8'}; background: {isChosen ? '#f0eee4' : '#fff'}; cursor: pointer;"
-                    on:click={() => {
-                      const existing = findExistingInCatalog(m);
-                      rows[i] = {
-                        ...row,
-                        previewMatch: m,
-                        existingMatch: existing,
-                        selected: existing ? null : m,
-                        title: m.title || row.title,
-                        year: m.release_date?.slice(0, 4) || String(m.year || '') || row.year
-                      };
-                    }}
-                  >
-                    {#if mPoster}
-                      <img src={mPoster} alt="" style="width: 24px; height: 36px; object-fit: cover; flex-shrink: 0;" />
-                    {/if}
-                    <span style="flex: 1; min-width: 0; font-size: 0.8rem;">
-                      <strong>{m.title}{m.season_number ? ` · Season ${m.season_number}` : ''}</strong>
-                      <span class="mono">({m.release_date?.slice(0, 4) || m.year || 'n.d.'})</span>
-                      {#if m.director}<span class="muted"> — Dir. {m.director}</span>{/if}
-                    </span>
-                    {#if isChosen}
-                      <span class="tag">Selected</span>
-                    {/if}
-                  </button>
+                  <option value={m.id}>
+                    {m.title}{m.season_number ? ` · Season ${m.season_number}` : ''} ({m.release_date?.slice(0, 4) || 'n.d.'}){m.director ? ` — Dir. ${m.director}` : ''}
+                  </option>
                 {/each}
-                {#if row.selected}
-                  <button
-                    type="button"
-                    class="btn-text"
-                    style="align-self: flex-start; font-size: 0.76rem;"
-                    on:click={() => { rows[i] = { ...row, selected: null }; }}
-                  >Skip this title</button>
-                {/if}
-              </div>
+              </select>
             {:else if row.status === 'none'}
               <span class="miss">No match found</span>
             {:else if row.status === 'error'}
-              <span class="miss">Lookup error</span>
+              <span class="miss" title={row.errorMessage || 'Lookup failed'}>
+                Lookup error{row.errorMessage ? `: ${row.errorMessage}` : ''}
+              </span>
             {/if}
 
             <button
               type="button"
               class="icon-btn"
-              on:click={() => { rows[i] = { ...row, refining: !row.refining, draftQuery: row.draftQuery ?? buildRefineQuery(row) }; }}
+              on:click={() => { rows[i] = { ...row, refining: !row.refining }; }}
               title="Refine search (edit title, year, director, or IMDb ID)"
               aria-label="Refine search"
             >
@@ -588,7 +584,6 @@ Better Call Saul Season 6 | drama"
                 type="button"
                 class="icon-btn"
                 class:active-watch={row.watch_status === ''}
-                disabled={Boolean(ex)}
                 on:click={() => setRowWatch(row.key, '')}
                 title="Unseen"
                 aria-label="Mark Unseen"
@@ -599,7 +594,6 @@ Better Call Saul Season 6 | drama"
                 type="button"
                 class="icon-btn"
                 class:active-watch={row.watch_status === 'liked'}
-                disabled={Boolean(ex)}
                 on:click={() => setRowWatch(row.key, 'liked')}
                 title="Seen & Liked"
                 aria-label="Mark Seen and Liked"
@@ -610,7 +604,6 @@ Better Call Saul Season 6 | drama"
                 type="button"
                 class="icon-btn"
                 class:active-watch={row.watch_status === 'unfinished'}
-                disabled={Boolean(ex)}
                 on:click={() => setRowWatch(row.key, 'unfinished')}
                 title="Unfinished"
                 aria-label="Mark Unfinished"
@@ -621,7 +614,6 @@ Better Call Saul Season 6 | drama"
                 type="button"
                 class="icon-btn"
                 class:active-watch={row.watch_status === 'disliked'}
-                disabled={Boolean(ex)}
                 on:click={() => setRowWatch(row.key, 'disliked')}
                 title="Seen & Disliked"
                 aria-label="Mark Seen and Disliked"
@@ -632,6 +624,18 @@ Better Call Saul Season 6 | drama"
 
             <button
               type="button"
+              class="btn-primary"
+              disabled={saving || running || (!ex && !row.selected) || (ex && (row.watch_status || '') === (ex.watch_status || ''))}
+              on:click={() => importRow(row.key)}
+              aria-label={ex ? `Save status for ${ex.title}` : `Import ${row.selected?.title || row.title}`}
+            >
+              {savingKey === row.key
+                ? (ex ? 'Saving…' : 'Importing…')
+                : (ex ? 'Save Status' : 'Import')}
+            </button>
+
+            <button
+              type="button"
               class="icon-btn icon-danger"
               on:click={() => removeRow(row.key)}
               title="Remove from import list"
@@ -639,23 +643,13 @@ Better Call Saul Season 6 | drama"
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
             </button>
+            {#if row.actionError}
+              <span class="miss" role="alert">{row.actionError}</span>
+            {/if}
           </div>
         </div>
       {/each}
     </div>
-
-    {#if rows.length > 0}
-      <div class="toolbar g-st-94debe">
-        <button
-          type="button"
-          class="btn-primary"
-          disabled={saving || running || matchedCount === 0}
-          on:click={commitSelected}
-        >
-          {saving ? 'Saving…' : `Add ${matchedCount} Matched to Not Available`}
-        </button>
-      </div>
-    {/if}
 
   {/if}
 </section>
