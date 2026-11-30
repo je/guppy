@@ -33,6 +33,8 @@
   export let onExportJson = null;
   export let onRetryMissingMetadata = null;
   export let onBackfillKeywords = null;
+  export let onBackfillDetails = null;
+  export let onBackfillPersons = null;
   export let onDetectQuality = null;
   export let onProbeSingleQuality = null;
   export let onAuditQualityMismatches = null;
@@ -44,6 +46,10 @@
   let detectingQuality = false;
   let qualityProgressText = '';
   let fetchingKeywords = false;
+  let fetchingDetails = false;
+  let detailProgressText = '';
+  let fetchingPersons = false;
+  let personProgressText = '';
   let keywordProgressText = '';
   let healthDisplayLimit = 60;
   export let onUndoActivity = null;
@@ -280,6 +286,10 @@
 
   $: missingEntries = databaseEntries.filter(i => i.status !== 'wanted' && !diskFolders.includes(i.folder_name));
   $: noPosterEntries = databaseEntries.filter(i => !i.poster_url || !i.poster_url.trim());
+  $: noDetailEntries = databaseEntries.filter(
+    i => (!i.detail_json || !i.detail_json.trim()) &&
+      (Number(i.tmdb_id) > 0 || /^tt\d{6,9}$/i.test(String(i.imdb_id || '').trim()))
+  );
   $: noImdbEntries = databaseEntries.filter(
     i => !i.imdb_id || !i.imdb_id.trim()
   );
@@ -346,6 +356,7 @@
     activeHealthFilter === 'tv' ? incompleteTvEntries :
     activeHealthFilter === 'duplicates' ? duplicateEntries :
     activeHealthFilter === 'keywords' ? noKeywordsEntries :
+    activeHealthFilter === 'details' ? noDetailEntries :
     [];
 
   $: activeHealthLabel =
@@ -355,6 +366,7 @@
     activeHealthFilter === 'tv' ? 'Seasons with Missing Episodes' :
     activeHealthFilter === 'duplicates' ? 'Duplicate Folders' :
     activeHealthFilter === 'keywords' ? 'Missing Keywords' :
+    activeHealthFilter === 'details' ? 'Missing Cached Details' :
     '';
 
   let selectedStatsTags = [];
@@ -501,6 +513,14 @@
     on:click={() => toggleHealthFilter('keywords')}
   >
     Keywords {noKeywordsEntries.length}
+  </button>
+  <button
+    type="button"
+    class="audit-health-pill"
+    class:active={activeHealthFilter === 'details'}
+    on:click={() => toggleHealthFilter('details')}
+  >
+    Details {noDetailEntries.length}
   </button>
   <button
     type="button"
@@ -768,6 +788,54 @@
             }}
           >
             {fetchingKeywords ? keywordProgressText : 'Fetch Keywords'}
+          </button>
+        {:else if activeHealthFilter === 'details'}
+          {#if metadataRetryMessage}
+            <span style="font-size: 0.85rem; color: #2b7a3d;">{metadataRetryMessage}</span>
+          {/if}
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={fetchingDetails || noDetailEntries.length === 0}
+            on:click={async () => {
+              if (fetchingDetails || !onBackfillDetails) return;
+              fetchingDetails = true;
+              detailProgressText = 'Caching 0/' + noDetailEntries.length + '…';
+              try {
+                const res = await onBackfillDetails((done, total, _patch, title) => {
+                  detailProgressText = title ? `Caching ${done}/${total}: ${title}…` : `Caching ${done}/${total}…`;
+                });
+                setAuditMessage(res?.updated > 0
+                  ? `Cached offline details for ${res.updated} of ${res.checked} title(s).`
+                  : `Checked ${res?.checked ?? 0} title(s).`);
+              } catch (err) {
+                setAuditMessage(`Detail cache failed: ${String(err?.message || err)}`);
+              } finally {
+                fetchingDetails = false;
+                detailProgressText = '';
+              }
+            }}
+          >
+            {fetchingDetails ? detailProgressText : 'Fetch Details'}
+          </button>
+          <button
+            type="button"
+            class="btn-secondary"
+            disabled={fetchingPersons}
+            on:click={async () => {
+              if (fetchingPersons || !onBackfillPersons) return;
+              fetchingPersons = true;
+              personProgressText = 'Caching persons…';
+              try {
+                const res = await onBackfillPersons((done, total) => { personProgressText = `Persons ${done}/${total}…`; });
+                setAuditMessage(`Cached ${res?.updated ?? 0} new person(s) (${res?.total ?? 0} total in cached titles).`);
+              } finally {
+                fetchingPersons = false;
+                personProgressText = '';
+              }
+            }}
+          >
+            {fetchingPersons ? personProgressText : 'Backfill Persons'}
           </button>
         {:else if activeHealthFilter === 'metafiles'}
           {#if missingSidecars.length > 0}

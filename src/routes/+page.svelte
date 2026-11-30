@@ -12,9 +12,14 @@
   import GuppyHeader from '$lib/GuppyHeader.svelte';
   import { discoverImportFolder } from '$lib/importDiscovery.js';
   import { scanLibrary } from '$lib/libraryScan.js';
-  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies } from '$lib/guppyStore.js';
+  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies } from '$lib/guppyStore.js';
 
   let viewMode = 'collection';
+  let catalogShuffleSeed = Math.random();
+  let catalogVisibleLimit = 60;
+  let catalogSortBy = 'shuffle';
+  let catalogLayoutMode = 'cards';
+  let savedCatalogScrollY = 0;
   let prevViewMode = 'collection';
   $: if (viewMode !== prevViewMode) {
     if (prevViewMode === 'split' && viewMode !== 'split') {
@@ -471,7 +476,7 @@
 
   let personReqId = 0;
 
-  async function openPersonPage(name, personId = null) {
+  async function openPersonPage(name, personId = null, titleHint = '', forceRefresh = false) {
     const cleanName = (name || '').trim();
     if (!cleanName && !personId) return;
 
@@ -482,15 +487,41 @@
     if (viewMode !== 'person') {
       viewHistory = [...viewHistory, viewMode];
     }
-    activePersonData = { name: cleanName, queryName: searchTerm, directed: [], acted: [], tvShows: [], matches: [] };
+    activePersonData = { name: cleanName, queryName: searchTerm, directed: [], acted: [], tvShows: [], matches: [], isLocalSeed: true };
     loadingPerson = true;
     statusMsg = '';
     viewMode = 'person';
 
     try {
-      const data = await fetchPersonFilmography(searchTerm, personId);
+      const localSeed = await buildLocalPersonFilmography(searchTerm, personId, databaseEntries).catch(() => null);
       if (reqId !== personReqId) return;
-      activePersonData = { ...data, queryName: searchTerm };
+      if (localSeed) {
+        activePersonData = { ...localSeed, queryName: searchTerm };
+        if (localSeed.hasCachedCredits && !forceRefresh) {
+          loadingPerson = false;
+          return;
+        }
+      }
+      const data = await fetchPersonFilmography(searchTerm, personId, titleHint);
+      if (reqId !== personReqId) return;
+      const mergeList = (remoteList = [], localList = []) => {
+        const seen = new Set(remoteList.map(x => Number(x.id) || String(x.title || '').toLowerCase()));
+        const extraLocal = localList.filter(x => !seen.has(Number(x.id)) && !seen.has(String(x.title || '').toLowerCase()));
+        return [...extraLocal, ...remoteList];
+      };
+      activePersonData = {
+        ...localSeed,
+        ...data,
+        directed: mergeList(data.directed, localSeed?.directed),
+        acted: mergeList(data.acted, localSeed?.acted),
+        tvShows: mergeList(data.tvShows, localSeed?.tvShows),
+        gender: data.gender || localSeed?.gender || 0,
+        birthday: data.birthday || localSeed?.birthday || '',
+        deathday: data.deathday || localSeed?.deathday || '',
+        place_of_birth: data.place_of_birth || localSeed?.place_of_birth || '',
+        queryName: searchTerm,
+        isLocalSeed: false
+      };
     } catch (err) {
       if (reqId !== personReqId) return;
       statusMsg = `Person lookup failed: ${err}`;
@@ -507,6 +538,10 @@
       viewHistory = viewHistory.slice(0, -1);
       if (prev && prev !== viewMode) {
         viewMode = prev;
+        if (prev === 'collection' && typeof window !== 'undefined') {
+          const targetY = savedCatalogScrollY;
+          requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo(0, targetY)));
+        }
         return;
       }
     }
@@ -516,6 +551,9 @@
 
   function openMoviePage(movie) {
     if (!movie) return;
+    if (viewMode === 'collection' && typeof window !== 'undefined') {
+      savedCatalogScrollY = window.scrollY || 0;
+    }
     if (viewMode !== 'movie') {
       viewHistory = [...viewHistory, viewMode];
     }
@@ -900,7 +938,7 @@
       allDatabaseEntries={databaseEntries}
       {diskFolders}
       {searchResults}
-      onSelectPerson={(name, id) => openPersonPage(name, id)}
+      onSelectPerson={(name, id, force = false) => openPersonPage(name, id, '', force)}
       onPersonClick={openPersonPage}
       onOpenMovie={openMoviePage}
       onWatchStatus={handleWatchStatusChange}
@@ -947,6 +985,10 @@
       }}
       onFilterCatalog={(q) => applyCatalogFilter(q, false)}
       movie={activeMovie}
+      onDetailRefreshed={(updated) => {
+        activeMovie = updated;
+        databaseEntries = databaseEntries.map(e => e.id === updated.id ? { ...e, detail_json: updated.detail_json, detail_synced_at: updated.detail_synced_at, episodes_json: updated.episodes_json || e.episodes_json } : e);
+      }}
       onDrive={Boolean(activeMovie.folder_name) && diskFolders.includes(activeMovie.folder_name)}
       onBack={goBack}
       onPersonClick={openPersonPage}
@@ -994,7 +1036,7 @@
       {diskFolders}
       {searchResults}
       {watchFilter}
-      onSelectPerson={(name, id) => openPersonPage(name, id)}
+      onSelectPerson={(name, id, force = false) => openPersonPage(name, id, '', force)}
       onPersonClick={openPersonPage}
       onBack={goBack}
       onOpenMovie={openMoviePage}
@@ -1042,6 +1084,10 @@
       bind:typeFilter={catalogTypeFilter}
       bind:collectionFilter={catalogCollectionFilter}
       bind:searchFilter={catalogSearchFilter}
+      bind:shuffleSeed={catalogShuffleSeed}
+      bind:visibleLimit={catalogVisibleLimit}
+      bind:sortBy={catalogSortBy}
+      bind:layoutMode={catalogLayoutMode}
       onLookup={handleLookup}
       onWikiLookup={handleWikiLookup}
       onSelect={handleUpdate}
@@ -1139,6 +1185,25 @@
         await runAudit();
         return res;
       }}
+      onBackfillDetails={async (onProgress) => {
+        const pendingPatches = new Map();
+        const flushPatches = () => {
+          if (pendingPatches.size === 0) return;
+          databaseEntries = databaseEntries.map(e => pendingPatches.has(e.id) ? { ...e, ...pendingPatches.get(e.id) } : e);
+          pendingPatches.clear();
+        };
+        const res = await backfillMissingDetails((done, total, rowPatch, title) => {
+          if (rowPatch?.id) {
+            pendingPatches.set(rowPatch.id, rowPatch);
+            if (pendingPatches.size >= 15 || done === total) flushPatches();
+          }
+          onProgress?.(done, total, rowPatch, title);
+        });
+        flushPatches();
+        await runAudit();
+        return res;
+      }}
+      onBackfillPersons={backfillAllPersons}
       onClearSubViews={() => { showBulkForm = false; importQueue = []; }}
       onToggleBulk={() => { const next = !showBulkForm; showBulkForm = next; if (next) { importQueue = []; auditResetNonce += 1; } }}
       onAudit={async (addedCount = 0) => {

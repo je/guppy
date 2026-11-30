@@ -421,7 +421,7 @@ export async function loadActivityLog(limit = 40) {
 const libraryEntryColumns = [
   'id', 'folder_name', 'title', 'year', 'quality', 'imdb_id', 'imdb_id_source', 'poster_url', 'director',
   'cast_list', 'overview', 'status', 'tags', 'clips', 'watch_status', 'media_type',
-  'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres', 'tmdb_keywords', 'imdb_keywords', 'collected_at', 'tmdb_synced_at', 'imdb_keywords_synced_at'
+  'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres', 'tmdb_keywords', 'imdb_keywords', 'collected_at', 'tmdb_synced_at', 'imdb_keywords_synced_at', 'detail_json', 'detail_synced_at'
 ];
 
 function matchesLibraryEntry(row, expected) {
@@ -767,6 +767,55 @@ export async function fetchEnrichedMovie(movie) {
     : await lookupImdbTtFallback(movie.title, movie.release_date?.slice(0, 4), directorObj ? directorObj.name : '');
   const imdbId = tmdbExternalImdb || suppliedImdb || fallback.imdb_id;
   const imdb_keywords = imdbId ? mergeKeywordsCsv(await fetchImdbKeywords(imdbId)) : '';
+  const rawCrew1 = details.credits?.crew || [];
+  const rawCast1 = details.credits?.cast || [];
+  const directorPeople = rawCrew1.filter(c => c.job === 'Director').map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: 'Director' }));
+  const writerPeople = rawCrew1.filter(c => ['Writer', 'Screenplay', 'Story'].includes(c.job)).map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job }));
+  const dpPeople = rawCrew1.filter(c => c.job === 'Director of Photography').map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job }));
+  const topJobs = new Set(['Director', 'Writer', 'Screenplay', 'Story', 'Director of Photography']);
+  const fullCrew = rawCrew1.filter(c => !topJobs.has(c.job)).map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job || '', department: c.department || '' }));
+  const writers = [...new Set(writerPeople.map(c => c.name))].join(', ');
+  const dpObj = dpPeople[0] || null;
+  const fullCast = rawCast1.map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, character: c.character || '' }));
+  const usRel = (details.release_dates?.results || []).find(r => r.iso_3166_1 === 'US');
+  const cert = (usRel?.release_dates || []).find(rd => rd.certification)?.certification || '';
+  const detailObj = {
+    release_date: details.release_date || '',
+    tagline: details.tagline || '',
+    original_title: details.original_title && details.original_title !== details.title ? details.original_title : '',
+    altTitles: (() => {
+      const seen = new Set([details.title, details.original_title].filter(Boolean).map(s => s.toLowerCase()));
+      const out = [];
+      for (const a of (details.alternative_titles?.titles || details.alternative_titles?.results || [])) {
+        const t = String(a?.title || '').trim();
+        if (!t || seen.has(t.toLowerCase())) continue;
+        seen.add(t.toLowerCase());
+        out.push({ title: t, country: a.iso_3166_1 || '', type: a.type || '' });
+      }
+      return out;
+    })(),
+    overview: details.overview || '',
+    director: directorObj ? directorObj.name : '',
+    directorPeople,
+    writers,
+    writerPeople,
+    cinematographer: dpObj ? dpObj.name : '',
+    dpPeople,
+    fullCast,
+    fullCrew,
+    runtime: details.runtime || null,
+    certification: cert,
+    countries,
+    languages: details.original_language || '',
+    genres,
+    studios: (details.production_companies || []).map(c => c.name).slice(0, 3)
+  };
+  const detail_json = JSON.stringify(detailObj);
+  const allDetailPersonIds = [directorPeople, writerPeople, dpPeople, fullCast, fullCrew].flat().map(p => Number(p?.id)).filter(n => n > 0);
+  if (allDetailPersonIds.length > 0 && typeof ensurePersonsCached === "function") {
+    ensurePersonsCached(allDetailPersonIds).catch(() => {});
+  }
+  const detail_synced_at = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const enrichedObj = {
     ...movie,
     title: movie.title,
@@ -783,7 +832,9 @@ export async function fetchEnrichedMovie(movie) {
     countries,
     genres,
     tmdb_keywords,
-    imdb_keywords
+    imdb_keywords,
+    detail_json,
+    detail_synced_at
   };
   if (movie?.id) enrichedMovieCache.set(movie.id, enrichedObj);
   return enrichedObj;
@@ -1195,8 +1246,8 @@ export async function updateExistingMovie(oldFolderName, existing, movie, onDisk
     }
   }
   const updateResult = await db.execute(
-    `UPDATE wishlist_videos SET folder_name=?, title=?, year=COALESCE(NULLIF(?,''),year), imdb_id=?, poster_url=?, director=?, cast_list=?, overview=?, runtime=COALESCE(NULLIF(?,''),runtime), countries=COALESCE(NULLIF(?,''),countries), genres=COALESCE(NULLIF(?,''),genres), tmdb_keywords=COALESCE(NULLIF(?,''),tmdb_keywords), imdb_keywords=COALESCE(NULLIF(?,''),imdb_keywords), tmdb_synced_at=datetime('now', 'localtime'), imdb_keywords_synced_at=CASE WHEN NULLIF(?,'') IS NOT NULL THEN datetime('now', 'localtime') ELSE imdb_keywords_synced_at END, tmdb_id=COALESCE(NULLIF(?,0),tmdb_id), imdb_id_source=? WHERE folder_name=?`,
-    [newFolderName, enriched.title, year, finalImdb, enriched.poster_url || '', enriched.director || '', enriched.cast_list || '', enriched.overview || '', enriched.runtime || '', enriched.countries || '', enriched.genres || '', enriched.tmdb_keywords || '', enriched.imdb_keywords || '', enriched.imdb_keywords || '', tmdbId, finalImdbSource, oldFolderName]
+    `UPDATE wishlist_videos SET folder_name=?, title=?, year=COALESCE(NULLIF(?,''),year), imdb_id=?, poster_url=?, director=?, cast_list=?, overview=?, runtime=COALESCE(NULLIF(?,''),runtime), countries=COALESCE(NULLIF(?,''),countries), genres=COALESCE(NULLIF(?,''),genres), tmdb_keywords=COALESCE(NULLIF(?,''),tmdb_keywords), imdb_keywords=COALESCE(NULLIF(?,''),imdb_keywords), detail_json=COALESCE(NULLIF(?,''),detail_json), detail_synced_at=CASE WHEN NULLIF(?,'') IS NOT NULL THEN ? ELSE detail_synced_at END, tmdb_synced_at=datetime('now', 'localtime'), imdb_keywords_synced_at=CASE WHEN NULLIF(?,'') IS NOT NULL THEN datetime('now', 'localtime') ELSE imdb_keywords_synced_at END, tmdb_id=COALESCE(NULLIF(?,0),tmdb_id), imdb_id_source=? WHERE folder_name=?`,
+    [newFolderName, enriched.title, year, finalImdb, enriched.poster_url || '', enriched.director || '', enriched.cast_list || '', enriched.overview || '', enriched.runtime || '', enriched.countries || '', enriched.genres || '', enriched.tmdb_keywords || '', enriched.imdb_keywords || '', enriched.detail_json || '', enriched.detail_json || '', enriched.detail_synced_at || '', enriched.imdb_keywords || '', tmdbId, finalImdbSource, oldFolderName]
   );
   const rowsAffected = updateResult?.changes ?? updateResult?.rowsAffected;
   if (rowsAffected === 0) throw new Error(`Catalog entry "${oldFolderName}" was not updated.`);
@@ -1376,9 +1427,11 @@ export async function enrichFilmBatch(list) {
   return out;
 }
 
-export async function fetchPersonFilmography(personName, selectedPersonId = null) {
+export async function fetchPersonFilmography(personName, selectedPersonId = null, explicitTitleHint = '') {
   const host = ["api", "themoviedb", "org"].join(".");
-  const titleHint = (String(personName || '').match(/\(([^)]+)\)/)?.[1] || '').toLowerCase().trim();
+  const parsedHint = (String(personName || '').match(/\(([^)]+)\)/)?.[1] || '').toLowerCase().trim();
+  const titleHint = String(explicitTitleHint || parsedHint || '').toLowerCase().trim();
+  const fromKnownTitle = Boolean(selectedPersonId || titleHint);
   const cleanName = String(personName || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleanName && !selectedPersonId) throw new Error("No person name provided.");
 
@@ -1425,8 +1478,23 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
       ? matches.find(p => (p.knownTitle || '').toLowerCase().includes(titleHint))
       : null;
     activePerson = selectedPersonId
-      ? matches.find(p => p.id === selectedPersonId) || hintedMatch || matches.at(0)
-      : hintedMatch || matches.at(0);
+      ? matches.find(p => Number(p.id) === Number(selectedPersonId)) || { id: Number(selectedPersonId), name: cleanName, knownFor: '', knownTitle: '' }
+      : hintedMatch || null;
+    if (!activePerson && titleHint && matches.length > 1) {
+      for (const cand of matches.slice(0, 6)) {
+        try {
+          const checkRes = await tauriFetch(`https://${host}/3/person/${cand.id}/combined_credits?api_key=${TMDB_API_KEY}`, { method: 'GET', headers: { 'Accept': 'application/json' } });
+          if (!checkRes.ok) continue;
+          const checkData = await checkRes.json();
+          const allTitles = [...(checkData.cast || []), ...(checkData.crew || [])].map(x => String(x.title || x.name || '').toLowerCase());
+          if (allTitles.some(t => t === titleHint || t.includes(titleHint))) {
+            activePerson = cand;
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+    if (!activePerson) activePerson = matches.at(0);
   } else if (selectedPersonId) {
     activePerson = { id: selectedPersonId, name: '', knownFor: '' };
   }
@@ -1495,7 +1563,7 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
   }
 
     const rawTvList = [...tvMap.values()]
-    .sort((a, b) => (b.episode_count || 0) - (a.episode_count || 0) || b.release_date.localeCompare(a.release_date))
+    .sort((a, b) => String(b.release_date || b.year || '0000').localeCompare(String(a.release_date || a.year || '0000')))
     .slice(0, 60);
 
   const tvShows = await Promise.all(
@@ -1516,11 +1584,35 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
     })
   );
 
+  let bio = { gender: Number(activePerson.gender) || 0, birthday: '', deathday: '', place_of_birth: '' };
+  try {
+    const pRes = await tauriFetch(`https://${host}/3/person/${activePerson.id}?api_key=${TMDB_API_KEY}`, { method: 'GET', headers: { 'Accept': 'application/json' } });
+    if (pRes.ok) {
+      const p = await pRes.json();
+      bio = {
+        gender: Number(p.gender) || bio.gender || 0,
+        birthday: p.birthday || '',
+        deathday: p.deathday || '',
+        place_of_birth: p.place_of_birth || ''
+      };
+      const db = await initDb();
+      try { await db.execute(`ALTER TABLE persons ADD COLUMN credits_json TEXT DEFAULT ''`); } catch (_) {}
+      try { await db.execute(`ALTER TABLE persons ADD COLUMN credits_synced_at TEXT DEFAULT ''`); } catch (_) {}
+      const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const creditsPayload = JSON.stringify({ directed, acted, tvShows, matches });
+      await db.execute(
+        `INSERT OR REPLACE INTO persons (person_id, name, gender, birthday, deathday, place_of_birth, synced_at, credits_json, credits_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [Number(activePerson.id), p.name || activePerson.name, bio.gender, bio.birthday, bio.deathday, bio.place_of_birth, nowStr, creditsPayload, nowStr]
+      ).catch(() => {});
+    }
+  } catch (_) {}
+
   return {
     id: activePerson.id,
     name: activePerson.name,
     knownFor: activePerson.knownFor,
-    matches,
+    ...bio,
+    matches: fromKnownTitle ? [] : matches,
     directed,
     acted,
     tvShows
@@ -1995,7 +2087,7 @@ export async function fetchMovieDetails(movie) {
 
   const host = ["api", "themoviedb", "org"].join(".");
   const res = await tauriFetch(
-    `https://${host}/3/${kind}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,release_dates,content_ratings`,
+    `https://${host}/3/${kind}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,release_dates,alternative_titles,content_ratings,alternative_titles`,
     { method: 'GET', headers: { 'Accept': 'application/json' } }
   );
   if (!res.ok) return null;
@@ -2003,50 +2095,55 @@ export async function fetchMovieDetails(movie) {
 
   const crew = d.credits?.crew || [];
   const cast = d.credits?.cast || [];
-  const directors = isTv
-    ? (d.created_by || []).map(c => c.name)
-    : crew.filter(c => c.job === 'Director').map(c => c.name);
-  const writers = [...new Set(crew.filter(c => ['Writer', 'Screenplay', 'Story'].includes(c.job)).map(c => c.name))].slice(0, 3).join(', ');
-  const cinematographer = crew.find(c => c.job === 'Director of Photography')?.name || '';
-  const fullCast = cast.slice(0, 16).map(c => ({ name: c.name, character: c.character || '' }));
-
+  const directorPeople = isTv
+    ? (d.created_by || []).map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: 'Creator' }))
+    : crew.filter(c => c.job === 'Director').map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: 'Director' }));
+  const writerPeople = crew.filter(c => ['Writer', 'Screenplay', 'Story'].includes(c.job)).map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job }));
+  const dpPeople = crew.filter(c => c.job === 'Director of Photography').map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job }));
+  const topJobs = new Set(['Director', 'Writer', 'Screenplay', 'Story', 'Director of Photography']);
+  const fullCrew = crew.filter(c => !topJobs.has(c.job)).map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, job: c.job || '', department: c.department || '' }));
+  const directors = directorPeople.map(c => c.name);
+  const writers = [...new Set(writerPeople.map(c => c.name))].join(', ');
+  const cinematographer = dpPeople[0]?.name || '';
+  const fullCast = cast.map(c => ({ id: c.id, name: c.name, gender: c.gender || 0, character: c.character || '' }));
+  const shared = {
+    release_date: isTv ? (d.first_air_date || '') : (d.release_date || ''),
+    tagline: d.tagline || '',
+    original_title: isTv ? (d.original_name && d.original_name !== d.name ? d.original_name : '') : (d.original_title && d.original_title !== d.title ? d.original_title : ''),
+    altTitles: (() => {
+      const mainT = isTv ? d.name : d.title;
+      const origT = isTv ? d.original_name : d.original_title;
+      const seen = new Set([mainT, origT].filter(Boolean).map(s => s.toLowerCase()));
+      const out = [];
+      for (const a of (d.alternative_titles?.titles || d.alternative_titles?.results || [])) {
+        const t = String(a?.title || '').trim();
+        if (!t || seen.has(t.toLowerCase())) continue;
+        seen.add(t.toLowerCase());
+        out.push({ title: t, country: a.iso_3166_1 || '', type: a.type || '' });
+      }
+      return out;
+    })(),
+    overview: d.overview || '',
+    director: directors.join(', '),
+    directorPeople,
+    writers,
+    writerPeople,
+    cinematographer,
+    dpPeople,
+    fullCast,
+    fullCrew,
+    languages: d.original_language || '',
+    genres: (d.genres || []).map(g => g.name).join(', '),
+    studios: (isTv ? (d.networks || d.production_companies || []) : (d.production_companies || [])).map(c => c.name).slice(0, 3)
+  };
   if (isTv) {
     const usRating = (d.content_ratings?.results || []).find(r => r.iso_3166_1 === 'US')?.rating || '';
     const epRuntime = Array.isArray(d.episode_run_time) && d.episode_run_time.length > 0 ? d.episode_run_time[0] : null;
-    return {
-      tagline: d.tagline || '',
-      original_title: d.original_name && d.original_name !== d.name ? d.original_name : '',
-      overview: d.overview || '',
-      director: directors.join(', '),
-      writers,
-      cinematographer,
-      fullCast,
-      runtime: epRuntime,
-      certification: usRating,
-      countries: (d.origin_country || []).join(', '),
-      languages: d.original_language || '',
-      genres: (d.genres || []).map(g => g.name).join(', '),
-      studios: (d.networks || d.production_companies || []).map(c => c.name).slice(0, 3)
-    };
+    return { ...shared, runtime: epRuntime, certification: usRating, countries: (d.origin_country || []).map(c => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c) || c; } catch { return c; } }).join(', ') };
   }
-
   const usRelease = (d.release_dates?.results || []).find(r => r.iso_3166_1 === 'US');
   const cert = (usRelease?.release_dates || []).find(rd => rd.certification)?.certification || '';
-  return {
-    tagline: d.tagline || '',
-    original_title: d.original_title && d.original_title !== d.title ? d.original_title : '',
-    overview: d.overview || '',
-    director: directors.join(', '),
-    writers,
-    cinematographer,
-    fullCast,
-    runtime: d.runtime || null,
-    certification: cert,
-    countries: (d.production_countries || []).map(c => c.name).join(', '),
-    languages: d.original_language || '',
-    genres: (d.genres || []).map(g => g.name).join(', '),
-    studios: (d.production_companies || []).map(c => c.name).slice(0, 3)
-  };
+  return { ...shared, runtime: d.runtime || null, certification: cert, countries: (d.production_countries || []).map(c => c.name).join(', ') };
 }
 
 
@@ -2593,7 +2690,14 @@ export async function fetchTvSeasonDetails(tvId, seasonNumber) {
     episode_number: ep.episode_number,
     name: ep.name || `Episode ${ep.episode_number}`,
     air_date: ep.air_date || '',
-    overview: ep.overview || ''
+    runtime: ep.runtime || null,
+    overview: ep.overview || '',
+    guest_stars: (ep.guest_stars || []).filter(g => g?.name).map(g => ({
+      id: g.id || null,
+      name: g.name,
+      gender: g.gender || 0,
+      character: g.character || ''
+    }))
   }));
 
   return {
@@ -3694,4 +3798,267 @@ export async function saveImdbKeywordsForEntry(entry, explicitList = null) {
     );
   }
   return csv;
+}
+
+export async function refreshMovieDetailCache(movie, { suppressLog = false } = {}) {
+  const details = await fetchMovieDetails(movie).catch(() => null);
+  let nextEpisodesJson = movie?.episodes_json || '';
+  if (movie?.media_type === 'tv' && (movie.tmdb_id || movie.id)) {
+    const tmdbId = movie.tmdb_id || await resolveTmdbId(movie);
+    if (tmdbId) {
+      const seasonData = await fetchTvSeasonDetails(tmdbId, movie.season_number || 1).catch(() => null);
+      if (seasonData?.episodes?.length > 0) {
+        let existing = [];
+        try { existing = nextEpisodesJson ? JSON.parse(nextEpisodesJson) : []; } catch (_) {}
+        const byNum = new Map(existing.map(e => [Number(e.episode_number), e]));
+        const merged = seasonData.episodes.map(ep => {
+          const prev = byNum.get(Number(ep.episode_number)) || {};
+          return {
+            ...prev,
+            ...ep,
+            watch_status: prev.watch_status || '',
+            tags: prev.tags || '',
+            clips: prev.clips || '',
+            file_name: prev.file_name || ''
+          };
+        });
+        nextEpisodesJson = JSON.stringify(merged);
+      }
+    }
+  }
+  const detailJson = details ? JSON.stringify(details) : (movie?.detail_json || '');
+  const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  if (movie?.id && detailJson) {
+    const db = await initDb();
+    try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN detail_json TEXT DEFAULT ''`); } catch (_) {}
+    try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN detail_synced_at TEXT DEFAULT ''`); } catch (_) {}
+    await db.execute(
+      `UPDATE wishlist_videos SET detail_json = ?, detail_synced_at = ?, episodes_json = COALESCE(NULLIF(?, ''), episodes_json) WHERE id = ?`,
+      [detailJson, nowStr, nextEpisodesJson, movie.id]
+    );
+    if (!suppressLog) {
+      await logActivity('Refreshed Details', movie.title || movie.folder_name, '');
+    }
+  }
+  return { details, detail_json: detailJson, detail_synced_at: nowStr, episodes_json: nextEpisodesJson };
+}
+
+export async function backfillMissingDetails(onProgress = null) {
+  const db = await initDb();
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN detail_json TEXT DEFAULT ''`); } catch (_) {}
+  try { await db.execute(`ALTER TABLE wishlist_videos ADD COLUMN detail_synced_at TEXT DEFAULT ''`); } catch (_) {}
+  const rows = await db.select(
+    `SELECT * FROM wishlist_videos
+     WHERE (detail_json IS NULL OR TRIM(detail_json) = '')
+       AND ((tmdb_id IS NOT NULL AND tmdb_id > 0) OR (imdb_id IS NOT NULL AND TRIM(imdb_id) != ''))`
+  );
+  let updated = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (onProgress) onProgress(i + 1, rows.length, null, row.title || row.folder_name);
+    const res = await refreshMovieDetailCache(row, { suppressLog: true }).catch(() => null);
+    if (res?.detail_json) {
+      updated += 1;
+      try {
+        const d = JSON.parse(res.detail_json);
+        const ids = [d.directorPeople, d.writerPeople, d.dpPeople, d.fullCast, d.fullCrew].flat().map(p => Number(p?.id)).filter(n => n > 0);
+        if (ids.length > 0) await ensurePersonsCached(ids).catch(() => {});
+      } catch (_) {}
+      await logActivity('Cached Details', row.title || row.folder_name, '');
+      if (onProgress) {
+        onProgress(i + 1, rows.length, {
+          id: row.id,
+          detail_json: res.detail_json,
+          detail_synced_at: res.detail_synced_at,
+          episodes_json: res.episodes_json || row.episodes_json
+        }, row.title || row.folder_name);
+      }
+    }
+  }
+  return { updated, checked: rows.length };
+}
+
+export function computeAgeAtRelease(birthday, releaseDate) {
+  const b = String(birthday || '').trim();
+  const r = String(releaseDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(b)) return null;
+  const ref = /^\d{4}-\d{2}-\d{2}$/.test(r) ? r : (/^\d{4}$/.test(r) ? `${r}-07-01` : '');
+  if (!ref) return null;
+  const [by, bm, bd] = b.split('-').map(Number);
+  const [ry, rm, rd] = ref.split('-').map(Number);
+  let age = ry - by;
+  if (rm < bm || (rm === bm && rd < bd)) age -= 1;
+  return age >= 0 && age <= 125 ? age : null;
+}
+
+export async function getCachedPersonsMap(personIds = []) {
+  const ids = [...new Set((personIds || []).map(Number).filter(n => n > 0))];
+  if (ids.length === 0) return {};
+  const db = await initDb();
+  try { await db.execute(`CREATE TABLE IF NOT EXISTS persons (person_id INTEGER PRIMARY KEY, name TEXT DEFAULT '', gender INTEGER DEFAULT 0, birthday TEXT DEFAULT '', deathday TEXT DEFAULT '', place_of_birth TEXT DEFAULT '', synced_at TEXT DEFAULT '')`); } catch (_) {}
+  const map = {};
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    const rows = await db.select(`SELECT * FROM persons WHERE person_id IN (${chunk.join(',')})`);
+    for (const r of rows) map[Number(r.person_id)] = r;
+  }
+  return map;
+}
+
+export async function ensurePersonsCached(personIds = [], onBatchUpdate = null) {
+  const ids = [...new Set((personIds || []).map(Number).filter(n => n > 0))];
+  if (ids.length === 0) return {};
+  const existing = await getCachedPersonsMap(ids);
+  const missing = ids.filter(id => !existing[id] || !existing[id].synced_at);
+  if (missing.length === 0) return existing;
+  const db = await initDb();
+  const host = ['api', 'themoviedb', 'org'].join('.');
+  const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const combined = { ...existing };
+  let cursor = 0;
+  async function worker() {
+    while (cursor < missing.length) {
+      const idx = cursor++;
+      const pid = missing[idx];
+      try {
+        const res = await tauriFetch(`https://${host}/3/person/${pid}?api_key=${TMDB_API_KEY}`, { method: 'GET', headers: { 'Accept': 'application/json' } });
+        if (!res.ok) continue;
+        const p = await res.json().catch(() => null);
+        if (!p?.id) continue;
+        const row = { person_id: Number(p.id), name: p.name || '', gender: Number(p.gender) || 0, birthday: p.birthday || '', deathday: p.deathday || '', place_of_birth: p.place_of_birth || '', synced_at: nowStr };
+        await db.execute(`INSERT OR REPLACE INTO persons (person_id, name, gender, birthday, deathday, place_of_birth, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, [row.person_id, row.name, row.gender, row.birthday, row.deathday, row.place_of_birth, row.synced_at]);
+        combined[row.person_id] = row;
+        if (onBatchUpdate && (idx % 6 === 5 || idx === missing.length - 1)) onBatchUpdate({ ...combined });
+      } catch (_) {}
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, missing.length) }, () => worker()));
+  return combined;
+}
+
+export async function backfillAllPersons(onProgress = null) {
+  const db = await initDb();
+  const rows = await db.select(`SELECT detail_json, episodes_json FROM wishlist_videos WHERE (detail_json IS NOT NULL AND TRIM(detail_json) != '') OR (episodes_json IS NOT NULL AND TRIM(episodes_json) != '')`);
+  const allIds = new Set();
+  for (const r of rows) {
+    try {
+      if (r.detail_json) {
+        const d = JSON.parse(r.detail_json);
+        for (const list of [d.directorPeople, d.writerPeople, d.dpPeople, d.fullCast, d.fullCrew]) {
+          for (const p of (list || [])) if (Number(p?.id) > 0) allIds.add(Number(p.id));
+        }
+      }
+      if (r.episodes_json) {
+        for (const ep of JSON.parse(r.episodes_json)) {
+          for (const gs of (ep?.guest_stars || [])) if (Number(gs?.id) > 0) allIds.add(Number(gs.id));
+        }
+      }
+    } catch (_) {}
+  }
+  const ids = [...allIds];
+  const existing = await getCachedPersonsMap(ids);
+  const missing = ids.filter(id => !existing[id] || !existing[id].synced_at);
+  let done = 0;
+  for (let i = 0; i < missing.length; i += 24) {
+    const batch = missing.slice(i, i + 24);
+    await ensurePersonsCached(batch);
+    done = Math.min(missing.length, i + batch.length);
+    if (onProgress) onProgress(done, missing.length);
+  }
+  if (done > 0) await logActivity('Cached Persons', `${done} person(s)`, 'Birthdays & Places');
+  return { updated: done, total: ids.length };
+}
+
+export async function buildLocalPersonFilmography(name, personId = null, entries = []) {
+  const cleanName = String(name || '').trim();
+  const needle = cleanName.toLowerCase();
+  const db = await initDb();
+  let personRow = null;
+  try {
+    if (Number(personId) > 0) {
+      const rows = await db.select('SELECT * FROM persons WHERE person_id = ? LIMIT 1', [Number(personId)]);
+      personRow = rows || null;
+    }
+    if (!personRow && needle) {
+      const rows = await db.select('SELECT * FROM persons WHERE LOWER(name) = ? LIMIT 1', [needle]);
+      personRow = rows || null;
+    }
+  } catch (_) {}
+
+  const directed = [];
+  const acted = [];
+  const tvShows = [];
+  const seenIds = new Set();
+
+  for (const item of (entries || [])) {
+    const key = item.folder_name || `id:${item.id}`;
+    if (seenIds.has(key)) continue;
+    let d = null;
+    try { d = item.detail_json ? JSON.parse(item.detail_json) : null; } catch (_) {}
+
+    const matchesPerson = (p) => {
+      if (!p) return false;
+      if (Number(personId) > 0 && Number(p.id) === Number(personId)) return true;
+      return needle && String(p.name || '').trim().toLowerCase() === needle;
+    };
+
+    const isDir = (item.director || '').split(',').map(s => s.trim().toLowerCase()).includes(needle) ||
+      (d?.directorPeople || []).some(matchesPerson);
+    const inCast = (item.cast_list || '').split(',').map(s => s.trim().toLowerCase()).includes(needle) ||
+      (d?.fullCast || []).some(matchesPerson);
+    const inCrew = (d?.writerPeople || []).some(matchesPerson) ||
+      (d?.dpPeople || []).some(matchesPerson) ||
+      (d?.fullCrew || []).some(matchesPerson);
+
+    let inEpGuest = false;
+    if (!inCast && item.episodes_json && item.episodes_json.includes('guest_stars')) {
+      try {
+        for (const ep of JSON.parse(item.episodes_json)) {
+          if ((ep?.guest_stars || []).some(matchesPerson)) { inEpGuest = true; break; }
+        }
+      } catch (_) {}
+    }
+
+    if (!isDir && !inCast && !inCrew && !inEpGuest) continue;
+    seenIds.add(key);
+
+    const cardObj = {
+      ...item,
+      id: item.tmdb_id || item.id,
+      release_date: item.year ? `${item.year}-01-01` : ''
+    };
+    if ((item.media_type || 'movie') === 'tv') {
+      tvShows.push(cardObj);
+    } else if (isDir) {
+      directed.push(cardObj);
+    } else {
+      acted.push(cardObj);
+    }
+  }
+
+  const sortNewestFirst = (arr) => arr.sort((a, b) => String(b.release_date || b.year || '0000').localeCompare(String(a.release_date || a.year || '0000')));
+  sortNewestFirst(directed);
+  sortNewestFirst(acted);
+  sortNewestFirst(tvShows);
+  let cachedCredits = null;
+  try { cachedCredits = personRow?.credits_json ? JSON.parse(personRow.credits_json) : null; } catch (_) {}
+  const mergeCached = (remoteList = [], localList = []) => {
+    const seen = new Set(remoteList.map(x => Number(x.id) || String(x.title || '').toLowerCase()));
+    const extraLocal = localList.filter(x => !seen.has(Number(x.id)) && !seen.has(String(x.title || '').toLowerCase()));
+    return [...extraLocal, ...remoteList];
+  };
+  return {
+    id: personRow?.person_id || personId || null,
+    name: personRow?.name || cleanName,
+    gender: Number(personRow?.gender) || 0,
+    birthday: personRow?.birthday || '',
+    deathday: personRow?.deathday || '',
+    place_of_birth: personRow?.place_of_birth || '',
+    directed: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.directed || [], directed) : directed),
+    acted: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.acted || [], acted) : acted),
+    tvShows: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.tvShows || [], tvShows) : tvShows),
+    matches: cachedCredits?.matches || [],
+    hasCachedCredits: Boolean(cachedCredits),
+    isLocalSeed: !cachedCredits
+  };
 }

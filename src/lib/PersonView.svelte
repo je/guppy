@@ -38,6 +38,7 @@
   export let onOpenMovie;
 
   let visibleActed = 24;
+  $: pGenderColor = Number(personData?.gender) === 1 ? '#b84a68' : (Number(personData?.gender) === 2 ? '#2b5b84' : (Number(personData?.gender) === 3 ? '#6b4c8a' : '#111'));
   let loadingMore = false;
   let lastPersonId = null;
   let justAddedIds = new Set();
@@ -225,15 +226,40 @@
 
 <section class="person-page">
   <div class="section-bar">
-    <h2>{personData?.name || (loading ? 'Loading…' : 'Filmography')}</h2>
-    {#if onBack}
-      <button type="button" class="btn-text" on:click={onBack}>← Back</button>
-    {/if}
+    <div>
+      <h2 style="color: {pGenderColor};">{personData?.name || (loading ? 'Loading…' : 'Filmography')}</h2>
+      {#if personData?.birthday || personData?.deathday || personData?.place_of_birth}
+        <div class="muted" style="font-style: normal; font-size: 0.84rem; margin-top: 2px;">
+          {#if personData.birthday}Born {personData.birthday}{/if}
+          {#if personData.deathday}{personData.birthday ? ' · ' : ''}Died {personData.deathday}{/if}
+          {#if personData.place_of_birth}{(personData.birthday || personData.deathday) ? ' · ' : ''}{personData.place_of_birth}{/if}
+        </div>
+      {/if}
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      {#if personData?.name && onSelectPerson}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={loading}
+          on:click={() => onSelectPerson(personData.queryName || personData.name, personData.id || null, true)}
+          title="Refresh person bio & filmography"
+          aria-label="Refresh person"
+        >
+          <svg class:spin={loading} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
+      {/if}
+      {#if onBack}
+        <button type="button" class="btn-text" on:click={onBack}>← Back</button>
+      {/if}
+    </div>
   </div>
 
   {#if loading}
-    <p class="loading-note">Loading filmography…</p>
-  {:else if personData}
+    <p class="loading-note">Loading full filmography…</p>
+  {/if}
+
+  {#if personData}
     {#if personData.matches?.length > 1}
       <div class="person-matches">
         <span class="match-label">Matches:</span>

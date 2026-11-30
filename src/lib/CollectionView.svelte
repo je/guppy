@@ -3,6 +3,7 @@
   import LoggedCard from '$lib/LoggedCard.svelte';
   import Icon from '$lib/Icon.svelte';
   import { fuzzyTextIncludes } from '$lib/guppyStore.js';
+  import { autoGrow } from '$lib/autoGrow.js';
 
   export let databaseEntries = [];
   export let diskFolders = [];
@@ -23,9 +24,9 @@
   export let searchFilter = '';
   export let collectionFilter = 'collected';
 
-  let layoutMode = 'cards';
-  let sortBy = 'shuffle';
-  let shuffleSeed = Math.random();
+  export let layoutMode = 'cards';
+  export let sortBy = 'shuffle';
+  export let shuffleSeed = Math.random();
   function seededWeight(str, seed) {
     let h = Math.floor(seed * 2147483647) || 1;
     const s = String(str || '');
@@ -34,12 +35,12 @@
     }
     return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
   }
-  let visibleLimit = 60;
+  export let visibleLimit = 60;
   let sentinelEl = null;
   let observer = null;
 
   $: filterKey = `${typeFilter}|${collectionFilter}|${searchFilter}|${sortBy}|${layoutMode}`;
-  let prevFilterKey = '';
+  let prevFilterKey = filterKey;
   $: if (filterKey !== prevFilterKey) {
     prevFilterKey = filterKey;
     visibleLimit = 60;
@@ -125,13 +126,25 @@
 
     const hasStructuredConstraint = requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
     if (hasStructuredConstraint) {
-      return fuzzyTextIncludes(item.title, textQuery);
+      let altText = '';
+      if (item.detail_json && item.detail_json.includes('altTitles')) {
+        try { altText = (JSON.parse(item.detail_json).altTitles || []).map(a => a.title).join(', '); } catch (_) {}
+      }
+      return fuzzyTextIncludes(item.title, textQuery) || (altText && fuzzyTextIncludes(altText, textQuery));
     }
 
+    let epGuestText = '';
+    if (item.episodes_json && item.episodes_json.includes('guest_stars')) {
+      try {
+        const eps = JSON.parse(item.episodes_json);
+        epGuestText = eps.flatMap(ep => (ep.guest_stars || []).map(g => g.name)).join(', ');
+      } catch (_) {}
+    }
     return [
       item.title,
       item.director,
-      item.cast_list
+      item.cast_list,
+      epGuestText
     ].some(v => fuzzyTextIncludes(v, textQuery));
   }
 
@@ -268,7 +281,7 @@
         </button>
       </div>
 
-      <input type="text" class="search-input" placeholder="Filter title, director, cast, tags, clips…" bind:value={searchFilter} on:click={() => { if (searchFilter) searchFilter = ''; }} />
+      <textarea rows="1" class="search-input" use:autoGrow={searchFilter} placeholder="Filter title, director, cast, tags, clips…" bind:value={searchFilter} on:click={() => { if (searchFilter) searchFilter = ''; }} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.preventDefault(); }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box;"></textarea>
     </div>
   </div>
 

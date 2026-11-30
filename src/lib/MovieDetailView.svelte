@@ -1,8 +1,9 @@
 <script>
   import { onMount } from 'svelte';
+  import { autoGrow } from '$lib/autoGrow.js';
   import Icon from '$lib/Icon.svelte';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
-  import { getMediaRoot, splitTagsList, fetchMovieDetails, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
+  import { getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
 
   export let movie;
   export let onDrive = true;
@@ -18,6 +19,7 @@
   export let onWatchStatus;
   export let onDelete;
   export let onAddWanted;
+  export let onDetailRefreshed = null;
 
   const imdbBase = ["https:/", "://imdb.com", "title", ""].join("/");
   const isDesktopTauri = typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
@@ -44,6 +46,33 @@
   })();
   let suggestedTags = [];
   let loadingExtra = true;
+  let refreshingDetails = false;
+  let personsMap = {};
+  function genderColor(g, pid) {
+    const code = Number(g) || Number(personsMap[pid]?.gender) || 0;
+    if (code === 1) return '#b84a68';
+    if (code === 2) return '#2b5b84';
+    if (code === 3) return '#6b4c8a';
+    return '#111';
+  }
+  function personAge(pid, overrideDate = '') {
+    const b = personsMap[pid]?.birthday;
+    const rel = overrideDate || extra?.release_date || (movie?.year ? String(movie.year) : '');
+    return computeAgeAtRelease(b, rel);
+  }
+  async function hydratePersonCache(detailData, eps = episodesList) {
+    const ids = new Set();
+    for (const list of [detailData?.directorPeople, detailData?.writerPeople, detailData?.dpPeople, detailData?.fullCast, detailData?.fullCrew]) {
+      for (const p of (list || [])) if (Number(p?.id) > 0) ids.add(Number(p.id));
+    }
+    for (const ep of (eps || [])) {
+      for (const gs of (ep?.guest_stars || [])) if (Number(gs?.id) > 0) ids.add(Number(gs.id));
+    }
+    const allIds = [...ids];
+    if (allIds.length === 0) return;
+    personsMap = await getCachedPersonsMap(allIds).catch(() => ({}));
+    personsMap = await ensurePersonsCached(allIds, (updated) => { personsMap = updated; }).catch(() => personsMap);
+  }
   let draftTags = movie.tags || '';
   let draftClips = movie.clips || '';
   let savedNote = '';
@@ -141,14 +170,31 @@
   onMount(async () => {
     const baseRoot = getMediaRoot(movie);
     const isLogged = Boolean(movie.folder_name);
-    const [details, folderFiles, keywords] = await Promise.all([
-      fetchMovieDetails(movie).catch(() => null),
+    let cachedExtra = null;
+    try { cachedExtra = movie?.detail_json ? JSON.parse(movie.detail_json) : null; } catch (_) {}
+    if (cachedExtra) {
+      extra = cachedExtra;
+      loadingExtra = false;
+    }
+    const [folderFiles, keywords] = await Promise.all([
       isLogged && onDrive && movie.status !== 'wanted' ? getMovieFolderFiles(movie.folder_name, baseRoot) : Promise.resolve([]),
       fetchMovieKeywords(movie).catch(() => [])
     ]);
-    extra = details;
     files = folderFiles;
     suggestedTags = keywords;
+    if (!cachedExtra) {
+      const refreshed = await refreshMovieDetailCache(movie, { suppressLog: true }).catch(() => null);
+      if (refreshed?.details) {
+        extra = refreshed.details;
+        movie = {
+          ...movie,
+          detail_json: refreshed.detail_json,
+          detail_synced_at: refreshed.detail_synced_at,
+          episodes_json: refreshed.episodes_json || movie.episodes_json
+        };
+        onDetailRefreshed?.(movie);
+      }
+    }
 
     if (movie.media_type === 'tv' && episodesList.length === 0 && (movie.tmdb_id || movie.id)) {
       const seasonData = await fetchTvSeasonDetails(movie.tmdb_id || movie.id, movie.season_number || 1).catch(() => null);
@@ -164,6 +210,7 @@
     }
 
     loadingExtra = false;
+    if (extra) hydratePersonCache(extra, episodesList);
   });
 
   function toggleSuggestedTag(tag) {
@@ -290,13 +337,10 @@
     </div>
   {/if}
   <div class="top-bar">
-    <button type="button" class="btn-text" on:click={onBack}>← Back</button>
-
-    <div class="icon-actions">
-      {#if copiedNote}
-        <span class="copied-note">Copied</span>
-      {/if}
-
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" class="icon-btn" on:click={onBack} title="Back" aria-label="Back">
+        <Icon name={movie.media_type === 'tv' ? 'tv' : (activeTagSet.has('adult') ? 'adult' : 'movie')} size={15} />
+      </button>
       {#if !movie.folder_name}
         <span class="tag tag-wanted">Not in Catalog</span>
       {:else if movie.media_type === 'tv' && ownedEpCount > 0 && (movie.status === 'wanted' || ownedEpCount < episodesList.length)}
@@ -307,6 +351,12 @@
         <span class="tag tag-missing">Missing</span>
       {:else if detailQualityBadge}
         <span class="tag" title={mainVideoFile || ''}>{detailQualityBadge}</span>
+      {/if}
+    </div>
+
+    <div class="icon-actions">
+      {#if copiedNote}
+        <span class="copied-note">Copied</span>
       {/if}
 
       {#if movie.folder_name}
@@ -357,6 +407,42 @@
       {/if}
       {#if probeStatusNote}
         <span class="mono" style="font-size: 0.78rem; color: #2b7a3d;">{probeStatusNote}</span>
+      {/if}
+
+      {#if movie.folder_name}
+        <button
+          type="button"
+          class="icon-btn"
+          disabled={refreshingDetails}
+          on:click={async () => {
+            if (refreshingDetails) return;
+            refreshingDetails = true;
+            try {
+              const res = await refreshMovieDetailCache(movie);
+              if (res?.details) {
+                extra = res.details;
+                movie = {
+                  ...movie,
+                  detail_json: res.detail_json,
+                  detail_synced_at: res.detail_synced_at,
+                  episodes_json: res.episodes_json || movie.episodes_json
+                };
+                onDetailRefreshed?.(movie);
+                hydratePersonCache(extra, episodesList);
+                probeStatusNote = `Updated "${movie.title}" details`;
+              } else {
+                probeStatusNote = `Could not refresh "${movie.title}" details`;
+              }
+              setTimeout(() => { probeStatusNote = ''; }, 4000);
+            } finally {
+              refreshingDetails = false;
+            }
+          }}
+          title="Refresh cast, crew & episode guest stars"
+          aria-label="Lookup"
+        >
+          <svg class:spin={refreshingDetails} width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
       {/if}
 
       {#if movie.imdb_id}
@@ -495,14 +581,55 @@
       {:else}
         <div class="hero-blank">No Poster</div>
       {/if}
+      <form class="tax-form" on:submit|preventDefault={saveTaxonomy}>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <h3 style="margin: 0;">Tags & Clips</h3>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            {#if savedNote}<span class="saved-note">{savedNote}</span>{/if}
+            <button type="submit" class="btn-primary">Save Tags & Clips</button>
+          </div>
+        </div>
+
+        {#if combinedTmdbTags.length > 0}
+          <div class="suggest-row">
+            {#each combinedTmdbTags as tagObj}
+              {@const isUsed = activeTagSet.has(tagObj.name.toLowerCase())}
+              <button
+                type="button"
+                class="tax-pill suggest-pill"
+                class:active-pill={isUsed}
+                style={isUsed
+                  ? 'color: #111; border: 1px solid #111; background: #f0eee4;'
+                  : tagObj.kind === 'extended'
+                    ? 'color: #7a7568; border: 1px dashed #9e998b;'
+                    : 'color: #7a7568; border: 1px solid #c8c4b8;'}
+                on:click={() => toggleSuggestedTag(tagObj.name)}
+                title={isUsed ? 'Included in your personal tags (click to remove)' : tagObj.kind === 'extended' ? 'Extended keyword (click to add to personal tags)' : 'TMDb keyword (click to add to personal tags)'}
+              >
+                {isUsed ? '✓ ' : ''}{tagObj.name}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        <label>
+          <span>Tags</span>
+          <textarea rows="1" use:autoGrow={draftTags} placeholder="noir, space opera, adult" bind:value={draftTags} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveTaxonomy(); } }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box; width: 100%; font-family: inherit; font-size: 0.85rem; background: #fff; color: #111; border: 1px solid #b8b4a6;"></textarea>
+        </label>
+
+        <label>
+          <span>Clips</span>
+          <textarea rows="1" use:autoGrow={draftClips} placeholder="nazi salute, beheading, fake suicide" bind:value={draftClips} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveTaxonomy(); } }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box; width: 100%; font-family: inherit; font-size: 0.85rem; background: #fff; color: #111; border: 1px solid #b8b4a6;"></textarea>
+        </label>
+      </form>
     </div>
 
     <div class="info-col">
       <div class="title-block">
+        {#if extra?.tagline}
+          <div class="tagline" style="margin-top: 0; margin-bottom: 4px;">“{extra.tagline}”</div>
+        {/if}
         <h2 style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <span style="display: inline-flex; align-items: center; color: #555;" title={movie.media_type === 'tv' ? 'TV Series' : (activeTagSet.has('adult') ? 'Adult Movie' : 'Movie')}>
-            <Icon name={movie.media_type === 'tv' ? 'tv' : (activeTagSet.has('adult') ? 'adult' : 'movie')} size={18} />
-          </span>
           {movie.title}
           {#if movie.media_type === 'tv' && movie.season_number}· Season {movie.season_number}{/if}
           <span class="year">({movie.year || 'n.d.'})</span>
@@ -511,8 +638,10 @@
         {#if extra?.original_title}
           <div class="orig-title">Original title: <em>{extra.original_title}</em></div>
         {/if}
-        {#if extra?.tagline}
-          <div class="tagline">“{extra.tagline}”</div>
+        {#if Array.isArray(extra?.altTitles) && extra.altTitles.length > 0}
+          <div class="orig-title" style="color: #111; font-style: normal;">
+            <span style="color: #555;">{extra.altTitles.length === 1 ? 'Alternate title:' : 'Alternate titles:'}</span>{' '}{#each extra.altTitles as alt, aIdx}{#if aIdx > 0}{', '}{/if}{alt.title}{#if alt.country}{' '}<span style="color: #666; font-size: 0.85em;">({alt.country})</span>{/if}{/each}
+          </div>
         {/if}
       </div>
 
@@ -525,28 +654,52 @@
       {/if}
 
       <dl class="credits-table">
-        {#if movie.director || extra?.director}
+        {#if extra?.directorPeople?.length > 0 || movie.director || extra?.director}
           <dt>Director</dt>
           <dd>
-            {#each (movie.director || extra?.director || '').split(',').map(s => s.trim()).filter(Boolean) as dir, i}
-              {#if i > 0}, {/if}
-              <button type="button" class="person-link" on:click={() => onPersonClick?.(dir)}>{dir}</button>
-            {/each}
+            {#if extra?.directorPeople?.length > 0}
+              {#each extra.directorPeople as dir, i}
+                {@const age = personAge(dir.id)}
+                {#if i > 0}, {/if}
+                <button type="button" class="person-link" style="color: {genderColor(dir.gender, dir.id)};" on:click={() => onPersonClick?.(dir.name, dir.id, movie.title)}>{dir.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+              {/each}
+            {:else}
+              {#each (movie.director || extra?.director || '').split(',').map(s => s.trim()).filter(Boolean) as dir, i}
+                {#if i > 0}, {/if}
+                <button type="button" class="person-link" on:click={() => onPersonClick?.(dir, null, movie.title)}>{dir}</button>
+              {/each}
+            {/if}
           </dd>
         {/if}
-        {#if extra?.writers}
+        {#if extra?.writerPeople?.length > 0 || extra?.writers}
           <dt>Writing</dt>
           <dd>
-            {#each extra.writers.split(',').map(s => s.trim()).filter(Boolean) as writer, i}
-              {#if i > 0}, {/if}
-              <button type="button" class="person-link" on:click={() => onPersonClick?.(writer)}>{writer}</button>
-            {/each}
+            {#if extra?.writerPeople?.length > 0}
+              {#each [...new Map(extra.writerPeople.map(w => [w.name, w])).values()] as writer, i}
+                {@const age = personAge(writer.id)}
+                {#if i > 0}, {/if}
+                <button type="button" class="person-link" style="color: {genderColor(writer.gender, writer.id)};" on:click={() => onPersonClick?.(writer.name, writer.id, movie.title)}>{writer.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+              {/each}
+            {:else}
+              {#each extra.writers.split(',').map(s => s.trim()).filter(Boolean) as writer, i}
+                {#if i > 0}, {/if}
+                <button type="button" class="person-link" on:click={() => onPersonClick?.(writer, null, movie.title)}>{writer}</button>
+              {/each}
+            {/if}
           </dd>
         {/if}
-        {#if extra?.cinematographer}
+        {#if extra?.dpPeople?.length > 0 || extra?.cinematographer}
           <dt>Cinematography</dt>
           <dd>
-            <button type="button" class="person-link" on:click={() => onPersonClick?.(extra.cinematographer)}>{extra.cinematographer}</button>
+            {#if extra?.dpPeople?.length > 0}
+              {#each extra.dpPeople as dp, i}
+                {@const age = personAge(dp.id)}
+                {#if i > 0}, {/if}
+                <button type="button" class="person-link" style="color: {genderColor(dp.gender, dp.id)};" on:click={() => onPersonClick?.(dp.name, dp.id, movie.title)}>{dp.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+              {/each}
+            {:else}
+              <button type="button" class="person-link" on:click={() => onPersonClick?.(extra.cinematographer, null, movie.title)}>{extra.cinematographer}</button>
+            {/if}
           </dd>
         {/if}
       </dl>
@@ -557,13 +710,30 @@
 
 
       {#if extra?.fullCast?.length > 0}
+        {@const castLeftCh = Math.min(25, Math.max(10, ...extra.fullCast.map(c => c.name.length + (personAge(c.id) !== null ? 5 : 0))))}
         <div class="sub-block">
-          <h3>Cast</h3>
-          <div class="cast-grid">
+          <h3>Cast ({extra.fullCast.length})</h3>
+          <div class="cast-grid" style="--cast-left: {castLeftCh}ch;">
             {#each extra.fullCast as c}
+              {@const age = personAge(c.id)}
               <div class="cast-row">
-                <button type="button" class="person-link" on:click={() => onPersonClick?.(c.name)}>{c.name}</button>
-                {#if c.character}<span class="char">as {c.character}</span>{/if}
+                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(c.gender, c.id)};" on:click={() => onPersonClick?.(c.name, c.id, movie.title)}>{c.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
+                <span class="char">{c.character ? `as ${c.character}` : ''}</span>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if extra?.fullCrew?.length > 0}
+        {@const crewLeftCh = Math.min(25, Math.max(10, ...extra.fullCrew.map(cr => cr.name.length + (personAge(cr.id) !== null ? 5 : 0))))}
+        <div class="sub-block">
+          <h3>Crew ({extra.fullCrew.length})</h3>
+          <div class="cast-grid" style="--cast-left: {crewLeftCh}ch;">
+            {#each extra.fullCrew as cr}
+              {@const age = personAge(cr.id)}
+              <div class="cast-row">
+                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(cr.gender, cr.id)};" on:click={() => onPersonClick?.(cr.name, cr.id, movie.title)}>{cr.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
+                <span class="char">{cr.job || ''}</span>
               </div>
             {/each}
           </div>
@@ -574,7 +744,7 @@
           <div>
             {#each movie.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, i}
               {#if i > 0}, {/if}
-              <button type="button" class="person-link" on:click={() => onPersonClick?.(actor)}>{actor}</button>
+              <button type="button" class="person-link" on:click={() => onPersonClick?.(actor, null, movie.title)}>{actor}</button>
             {/each}
           </div>
         </div>
@@ -681,6 +851,15 @@
                 {#if ep.overview}
                   <p class="synopsis">{ep.overview}</p>
                 {/if}
+                {#if Array.isArray(ep.guest_stars) && ep.guest_stars.length > 0}
+                  <div class="credits" style="font-size: 0.78rem; margin-top: 3px; color: #555;">
+                    <span style="color: #777;">Guests:</span>
+                    {#each ep.guest_stars as gs, gIdx}
+                      {#if gIdx > 0}, {/if}
+                      {@const gAge = personAge(gs.id, ep.air_date)}<button type="button" class="person-link" style="color: {genderColor(gs.gender, gs.id)};" on:click|stopPropagation={() => onPersonClick?.(gs.name, gs.id, movie.title)}>{gs.name}</button>{#if gAge !== null}{' '}<span style="color: #666;">({gAge})</span>{/if}{#if gs.character}{' '}<span style="color: #666; font-size: inherit;">({gs.character})</span>{/if}
+                    {/each}
+                  </div>
+                {/if}
 
                 {#if epTags.length > 0 || epClips.length > 0}
                   <div class="tax-pills g-st-07c6a7">
@@ -705,45 +884,6 @@
       {/if}
 
 
-      <form class="tax-form" on:submit|preventDefault={saveTaxonomy}>
-        <h3>Tags & Clips</h3>
-
-        {#if combinedTmdbTags.length > 0}
-          <div class="suggest-row">
-            {#each combinedTmdbTags as tagObj}
-              {@const isUsed = activeTagSet.has(tagObj.name.toLowerCase())}
-              <button
-                type="button"
-                class="tax-pill suggest-pill"
-                class:active-pill={isUsed}
-                style={isUsed
-                  ? 'color: #111; border: 1px solid #111; background: #f0eee4;'
-                  : tagObj.kind === 'extended'
-                    ? 'color: #7a7568; border: 1px dashed #9e998b;'
-                    : 'color: #7a7568; border: 1px solid #c8c4b8;'}
-                on:click={() => toggleSuggestedTag(tagObj.name)}
-                title={isUsed ? 'Included in your personal tags (click to remove)' : tagObj.kind === 'extended' ? 'Extended keyword (click to add to personal tags)' : 'TMDb keyword (click to add to personal tags)'}
-              >
-                {isUsed ? '✓ ' : ''}{tagObj.name}
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        <label>
-          <span>Tags</span>
-          <input type="text" placeholder="noir, space opera, adult" bind:value={draftTags} />
-        </label>
-
-        <label>
-          <span>Clips</span>
-          <input type="text" placeholder="nazi salute, beheading, fake suicide" bind:value={draftClips} />
-        </label>
-        <div class="tax-actions">
-          <button type="submit" class="btn-primary">Save Tags & Clips</button>
-          {#if savedNote}<span class="saved-note">{savedNote}</span>{/if}
-        </div>
-      </form>
 
       {#if movie.folder_name && onDrive && movie.status !== 'wanted'}
         <div class="sub-block">

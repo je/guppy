@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { autoGrow } from '$lib/autoGrow.js';
   import Icon from '$lib/Icon.svelte';
   import { getPrimaryVideoExt, THE_MOVIES_ROOT, MEDIA_ROOT, TV_ROOT } from '$lib/guppyStore.js';
   import { exists } from '@tauri-apps/plugin-fs';
@@ -14,6 +15,18 @@
   export let onSelect;
   export let onDelete;
   export let onPersonClick;
+  function resolveCardPersonId(personName) {
+    const needle = String(personName || '').trim().toLowerCase();
+    if (!needle || !item?.detail_json) return null;
+    try {
+      const d = JSON.parse(item.detail_json);
+      for (const list of [d.directorPeople, d.writerPeople, d.dpPeople, d.fullCast, d.fullCrew]) {
+        const hit = (list || []).find(p => Number(p?.id) > 0 && String(p?.name || '').trim().toLowerCase() === needle);
+        if (hit) return Number(hit.id);
+      }
+    } catch (_) {}
+    return null;
+  }
   export let onTagClick;
   export let onSaveTags;
   export let onWatchStatus;
@@ -522,14 +535,14 @@
                 Dir.
                 {#each item.director.split(',').map(s => s.trim()).filter(Boolean) as dir, idx}
                     {#if idx > 0}, {/if}
-                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir)}>{dir}</button>
+                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), item.title)}>{dir}</button>
                 {/each}
                 {/if}
                 {#if item.director && item.cast_list} · {/if}
                 {#if item.cast_list}
                 {#each item.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, idx}
                     {#if idx > 0}, {/if}
-                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor)}>{actor}</button>
+                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), item.title)}>{actor}</button>
                 {/each}
                 {/if}
             </div>
@@ -575,7 +588,7 @@
 
         {#if editingTags}
           <form class="tag-editor" on:submit|preventDefault={submitTags}>
-            <input type="text" placeholder="Tags (comma-separated: noir, space opera)" bind:value={draftTags} />
+            <textarea rows="1" use:autoGrow={draftTags} placeholder="Tags (comma-separated: noir, space opera)" bind:value={draftTags} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitTags(); } }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box; width: 100%; font-family: inherit; font-size: 0.8rem; background: #fff; color: #111; border: 1px solid #b8b4a6;"></textarea>
 
             {#if loadingTags}
               <div class="muted g-st-3a883c">Loading tags…</div>
@@ -612,7 +625,7 @@
               {/if}
             {/if}
 
-            <input type="text" placeholder="Clips (comma-separated: nazi salute, beheading)" bind:value={draftClips} />
+            <textarea rows="1" use:autoGrow={draftClips} placeholder="Clips (comma-separated: nazi salute, beheading)" bind:value={draftClips} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitTags(); } }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box; width: 100%; font-family: inherit; font-size: 0.8rem; background: #fff; color: #111; border: 1px solid #b8b4a6;"></textarea>
             <div class="editor-btns">
               <button type="submit" class="btn-save">Save</button>
               <button type="button" class="btn-cancel" on:click={() => editingTags = false}>Cancel</button>
@@ -703,14 +716,14 @@
                     Dir.
                     {#each match.director.split(',').map(s => s.trim()).filter(Boolean) as dir, idx}
                       {#if idx > 0}, {/if}
-                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir)}>{dir}</button>
+                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), item.title)}>{dir}</button>
                     {/each}
                   {/if}
                   {#if match.director && match.cast_list} · {/if}
                   {#if match.cast_list}
                     {#each match.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, idx}
                       {#if idx > 0}, {/if}
-                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor)}>{actor}</button>
+                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), item.title)}>{actor}</button>
                     {/each}
                   {/if}
                 </div>

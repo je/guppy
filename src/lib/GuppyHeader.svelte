@@ -1,4 +1,5 @@
 <script>
+  import { autoGrow } from '$lib/autoGrow.js';
   export let viewMode = 'collection';
   export let isRemote = true;
   export let connStatus = { mode: 'checking', serverUrl: '', serverOk: false, driveMounted: false };
@@ -121,7 +122,7 @@
 
   <div class="header-right">
     <form class="person-search" on:submit|preventDefault={() => { const q = personQuery; personQuery = ''; onUniversalSearch(q); }}>
-      <textarea bind:value={personQuery} rows="1" placeholder="name (year-year) [keywords]" aria-label="Universal search" style="resize: none; overflow: hidden; height: 30px; min-height: 30px !important; line-height: 1.3; padding: 5px 8px;"
+      <textarea bind:value={personQuery} rows="1" placeholder="name (year-year) [keywords]" aria-label="Universal search" use:autoGrow={personQuery} style="resize: none; overflow: hidden; min-height: 30px !important; line-height: 1.3; padding: 5px 8px; box-sizing: border-box;"
         on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const q = personQuery; personQuery = ''; onUniversalSearch(q); } }}>
       </textarea>
     </form>
