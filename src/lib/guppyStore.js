@@ -174,6 +174,7 @@ const writeFile = async (path, bytes) => {
   return tauriFs.writeFile(path, bytes);
 };
 
+import { invoke } from '@tauri-apps/api/core';
 import { openPath } from '@tauri-apps/plugin-opener';
 
 export function isAdultEntry(item) {
@@ -3495,7 +3496,6 @@ export async function resolveLocalMediaPath(fullPath) {
 }
 
 export async function mountSharedDrive() {
-  const { invoke } = await import('@tauri-apps/api/core');
   return await invoke('mount_shared_drive');
 }
 

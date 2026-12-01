@@ -884,8 +884,6 @@
     {isRemote}
     {connStatus}
     {mountingDrive}
-    {showAdultOnly}
-    {adultProgress}
     {watchFilter}
     {listedCount}
     {unwatchedCount}
@@ -902,9 +900,6 @@
     onRefresh={handleRefreshConnection}
     onSwitchAudit={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; viewMode = 'split'; }}
     onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; tempIncludeAdult = false; watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = ''; viewMode = 'collection'; }}
-    onAdultMousedown={startAdultHold}
-    onAdultMouseup={cancelAdultHold}
-    onAdultMouseleave={cancelAdultHold}
     onCatalogAuditToggle={handleCatalogAuditToggle}
     onWatchFilter={(filter) => { tempIncludeAdult = false; watchFilter = filter; activeMovie = null; viewMode = 'collection'; }}
     onStatistics={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = activeAuditHealthFilter === 'stats' ? '' : 'stats'; }}

@@ -6,8 +6,6 @@
   export let mountingDrive = false;
   export let refreshingConnection = false;
   export let activeBackfillText = '';
-  export let showAdultOnly = false;
-  export let adultProgress = 0;
   export let watchFilter = 'all';
   export let listedCount = 0;
   export let unwatchedCount = 0;
@@ -24,10 +22,6 @@
   export let onRefresh;
   export let onSwitchAudit;
   export let onReturnCatalog;
-  export let onAdultMousedown;
-  export let onAdultMouseup;
-  export let onAdultMouseleave;
-  export let onCatalogAuditToggle = () => {};
   export let onWatchFilter;
   export let onFileLibrary;
   export let onStatistics = () => {};
