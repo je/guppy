@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import LoggedCard from '$lib/LoggedCard.svelte';
   import Icon from '$lib/Icon.svelte';
-  import { fuzzyTextIncludes } from '$lib/guppyStore.js';
+  import { fuzzyTextIncludes, matchesCatalogQuery } from '$lib/guppyStore.js';
   import { autoGrow } from '$lib/autoGrow.js';
 
   export let databaseEntries = [];
@@ -70,82 +70,7 @@
     if (tFilter === 'tv' && item.media_type !== 'tv') return false;
     if (cFilter === 'collected' && item.status === 'wanted') return false;
     if (cFilter === 'wanted' && item.status !== 'wanted') return false;
-
-    let remaining = String(qText || '').toLowerCase().trim();
-    if (!remaining) return true;
-
-    // 1. Extract bracketed tag sets: [tag1, tag2, ...] (requires ALL listed tags)
-    const requiredTags = [];
-    remaining = remaining.replace(/\[([^\]]+)\]/g, (_, inner) => {
-      for (const rawTag of inner.split(',')) {
-        const t = rawTag.trim();
-        if (t) requiredTags.push(t);
-      }
-      return ' ';
-    });
-
-    if (requiredTags.length > 0) {
-      const itemTags = [item.tags, item.tmdb_keywords, item.imdb_keywords, item.genres]
-        .filter(Boolean)
-        .join(',')
-        .toLowerCase()
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean);
-      if (!requiredTags.every(req => itemTags.includes(req))) return false;
-    }
-
-    // 2. Extract year range (1970-1980) / 1972-1973 or single parenthesized year (1971)
-    let yearMin = null;
-    let yearMax = null;
-    remaining = remaining.replace(/\(\s*((?:19|20)\d{2})(?:\s*[-–]\s*((?:19|20)\d{2}))?\s*\)/g, (_, y1, y2) => {
-      const a = Number(y1);
-      const b = y2 ? Number(y2) : a;
-      yearMin = Math.min(a, b);
-      yearMax = Math.max(a, b);
-      return ' ';
-    });
-    if (yearMin === null) {
-      remaining = remaining.replace(/\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b/g, (_, y1, y2) => {
-        const a = Number(y1);
-        const b = Number(y2);
-        yearMin = Math.min(a, b);
-        yearMax = Math.max(a, b);
-        return ' ';
-      });
-    }
-
-    if (yearMin !== null && yearMax !== null) {
-      const y = Number(item.year) || 0;
-      if (!y || y < yearMin || y > yearMax) return false;
-    }
-
-    // 3. Remaining text: if year/range or [keywords] are present, match title only; otherwise match title OR person (title, director, cast_list)
-    const textQuery = remaining.replace(/\s+/g, ' ').trim();
-    if (!textQuery) return true;
-
-    const hasStructuredConstraint = requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
-    if (hasStructuredConstraint) {
-      let altText = '';
-      if (item.detail_json && item.detail_json.includes('altTitles')) {
-        try { altText = (JSON.parse(item.detail_json).altTitles || []).map(a => a.title).join(', '); } catch (_) {}
-      }
-      return fuzzyTextIncludes(item.title, textQuery) || (altText && fuzzyTextIncludes(altText, textQuery));
-    }
-
-    let epGuestText = '';
-    if (item.episodes_json && item.episodes_json.includes('guest_stars')) {
-      try {
-        const eps = JSON.parse(item.episodes_json);
-        epGuestText = eps.flatMap(ep => (ep.guest_stars || []).map(g => g.name)).join(', ');
-      } catch (_) {}
-    }
-    return [
-      item.title,
-      item.director,
-      item.cast_list,
-      epGuestText
-    ].some(v => fuzzyTextIncludes(v, textQuery));
+    return matchesCatalogQuery(item, qText);
   }
 
   $: activeFilterTags = (() => {

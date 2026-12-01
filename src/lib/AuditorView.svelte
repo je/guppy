@@ -14,7 +14,7 @@
     clearActivityLog,
     scanMissingSidecarsOnDisk, splitTagsList,
     syncMissingJellyfinSidecars
-  } from '$lib/guppyStore.js';
+  , getUncachedPersonsList } from '$lib/guppyStore.js';
 
   export let orphans = [];
   export let databaseEntries = [];
@@ -108,6 +108,11 @@
   let activityEntries = [];
   let activityLimit = 40;
   let missingSidecars = cachedMissingSidecars || [];
+  let uncachedPersons = [];
+  async function refreshUncachedPersons() {
+    uncachedPersons = await getUncachedPersonsList().catch(() => []);
+  }
+  onMount(() => { refreshUncachedPersons(); });
   let scanningSidecars = false;
   let healthUpdateSequence = 0;
   let retryingMetadata = false;
@@ -357,6 +362,7 @@
     activeHealthFilter === 'duplicates' ? duplicateEntries :
     activeHealthFilter === 'keywords' ? noKeywordsEntries :
     activeHealthFilter === 'details' ? noDetailEntries :
+    activeHealthFilter === 'persons' ? uncachedPersons :
     [];
 
   $: activeHealthLabel =
@@ -367,6 +373,7 @@
     activeHealthFilter === 'duplicates' ? 'Duplicate Folders' :
     activeHealthFilter === 'keywords' ? 'Missing Keywords' :
     activeHealthFilter === 'details' ? 'Missing Cached Details' :
+    activeHealthFilter === 'persons' ? 'Missing Person Bios' :
     '';
 
   let selectedStatsTags = [];
@@ -405,7 +412,7 @@
   $: diskFolderSet = new Set(diskFolders);
   $: allTagStats = (() => {
     const map = new Map();
-    for (const item of databaseEntries) {
+    for (const item of databaseEntries.filter(i => i.status !== 'wanted')) {
       const personal = splitTagsList(item.tags);
       const tmdb = splitTagsList(item.tmdb_keywords);
       const ext = splitTagsList(item.imdb_keywords);
@@ -438,7 +445,7 @@
     return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   })();
   $: directorStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => String(i.director || '').split(','), 40) : [];
-  $: yearStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => (Number(i.year) ? [String(i.year)] : [])) : [];
+  $: yearStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries.filter(i => i.status !== 'wanted'), diskFolderSet, i => (Number(i.year) ? [String(i.year)] : [])) : [];
   $: castStats = activeHealthFilter === 'stats' ? countDualBreakdown(databaseEntries, diskFolderSet, i => String(i.cast_list || '').split(','), 40) : [];
   $: visibleYearStats = yearStats.slice(0, Math.max(directorStats.length, castStats.length));
 
@@ -525,6 +532,14 @@
   <button
     type="button"
     class="audit-health-pill"
+    class:active={activeHealthFilter === 'persons'}
+    on:click={() => { toggleHealthFilter('persons'); refreshUncachedPersons(); }}
+  >
+    Persons {uncachedPersons.length}
+  </button>
+  <button
+    type="button"
+    class="audit-health-pill"
     class:active={activeHealthFilter === 'tv'}
     on:click={() => toggleHealthFilter('tv')}
   >
@@ -586,7 +601,7 @@
       <h2>Statistics <span class="count">({databaseEntries.length} listed · {ownedCount} available)</span></h2>
       {#if selectedStatsTags.length > 0}
         <div style="display: inline-flex; align-items: center; gap: 8px;">
-          <button type="button" class="btn-primary" on:click={() => { const q = `[${selectedStatsTags.join(', ')}]`; selectedStatsTags = []; onFilterCatalog?.(q, false); }}>
+          <button type="button" class="btn-primary" on:click={() => { const q = `[${selectedStatsTags.join(', ')}]`; selectedStatsTags = []; onFilterCatalog?.(q, false, null, true); }}>
             Browse Selected {selectedStatsTags.length}
           </button>
           <button type="button" class="btn-text" on:click={() => { selectedStatsTags = []; }}>Clear</button>
@@ -603,8 +618,8 @@
         <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
           {#each directorStats as row}
             <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
-              <button type="button" class="person-link" style="text-align: left;" on:click={() => onFilterCatalog?.(row.name)}>{row.name}</button>
-              <span class="mono">{row.listed} / {row.available}</span>
+              <button type="button" class="person-link" style="text-align: left;" on:click={() => onPersonClick?.(row.name)}>{row.name}</button>
+              <span class="mono"><button type="button" class="person-link mono" title="Show all listed titles by {row.name}" on:click={() => onFilterCatalog?.(`dir:"${row.name}"`, false, 'all', true)}>{row.listed}</button> / <button type="button" class="person-link mono" title="Show available titles by {row.name}" on:click={() => onFilterCatalog?.(`dir:"${row.name}"`, false, 'collected', true)}>{row.available}</button></span>
             </li>
           {/each}
         </ul>
@@ -618,8 +633,8 @@
         <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
           {#each visibleYearStats as row}
             <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
-              <button type="button" class="person-link mono" style="text-align: left;" on:click={() => onFilterCatalog?.(`(${row.name})`)}>{row.name}</button>
-              <span class="mono">{row.listed} / {row.available}</span>
+              <button type="button" class="person-link mono" style="text-align: left;" on:click={() => onFilterCatalog?.(`(${row.name})`, false, 'all', true)}>{row.name}</button>
+              <span class="mono"><button type="button" class="person-link mono" title="Show all listed {row.name} titles" on:click={() => onFilterCatalog?.(`(${row.name})`, false, 'all', true)}>{row.listed}</button> / <button type="button" class="person-link mono" title="Show available {row.name} titles" on:click={() => onFilterCatalog?.(`(${row.name})`, false, 'collected', true)}>{row.available}</button></span>
             </li>
           {/each}
         </ul>
@@ -633,8 +648,8 @@
         <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem;">
           {#each castStats as row}
             <li style="display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #ece8dc; padding-bottom: 3px;">
-              <button type="button" class="person-link" style="text-align: left;" on:click={() => onFilterCatalog?.(row.name)}>{row.name}</button>
-              <span class="mono">{row.listed} / {row.available}</span>
+              <button type="button" class="person-link" style="text-align: left;" on:click={() => onPersonClick?.(row.name)}>{row.name}</button>
+              <span class="mono"><button type="button" class="person-link mono" title="Show all listed titles with {row.name}" on:click={() => onFilterCatalog?.(`cast:"${row.name}"`, false, 'all', true)}>{row.listed}</button> / <button type="button" class="person-link mono" title="Show available titles with {row.name}" on:click={() => onFilterCatalog?.(`cast:"${row.name}"`, false, 'collected', true)}>{row.available}</button></span>
             </li>
           {/each}
         </ul>
@@ -818,16 +833,18 @@
           >
             {fetchingDetails ? detailProgressText : 'Fetch Details'}
           </button>
+        {:else if activeHealthFilter === 'persons'}
           <button
             type="button"
-            class="btn-secondary"
-            disabled={fetchingPersons}
+            class="btn-primary"
+            disabled={fetchingPersons || uncachedPersons.length === 0}
             on:click={async () => {
               if (fetchingPersons || !onBackfillPersons) return;
               fetchingPersons = true;
               personProgressText = 'Caching persons…';
               try {
-                const res = await onBackfillPersons((done, total) => { personProgressText = `Persons ${done}/${total}…`; });
+                const res = await onBackfillPersons((done, total, personName = '') => { personProgressText = personName ? `Persons ${done}/${total} (${personName})…` : `Persons ${done}/${total}…`; });
+                await refreshUncachedPersons();
                 setAuditMessage(`Cached ${res?.updated ?? 0} new person(s) (${res?.total ?? 0} total in cached titles).`);
               } finally {
                 fetchingPersons = false;
@@ -835,7 +852,7 @@
               }
             }}
           >
-            {fetchingPersons ? personProgressText : 'Backfill Persons'}
+            {fetchingPersons ? personProgressText : `Backfill Persons (${uncachedPersons.length})`}
           </button>
         {:else if activeHealthFilter === 'metafiles'}
           {#if missingSidecars.length > 0}
@@ -883,6 +900,19 @@
     {#if activeHealthList.length > 0}
       <div class="grid-3">
         {#each activeHealthList.slice(0, healthDisplayLimit) as item, idx (`${item.id ?? ''}:${item.folder_name ?? ''}:${idx}`)}
+          {#if activeHealthFilter === 'persons'}
+            <article class="catalog-entry" style="padding: 7px 10px;">
+              <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px;">
+                <button type="button" class="person-link title" style="font-size: 0.92rem; text-align: left;" on:click={() => onPersonClick?.(item.name, item.id, item.sampleTitle)}>{item.name}</button>
+                <span class="mono muted" style="font-size: 0.76rem;">#{item.id}</span>
+              </div>
+              {#if item.sampleTitle || item.role}
+                <div class="muted" style="font-size: 0.8rem; margin-top: 2px;">
+                  {#if item.sampleTitle}{item.sampleTitle}{/if}{#if item.sampleTitle && item.role} · {/if}{#if item.role}{item.role}{/if}
+                </div>
+              {/if}
+            </article>
+          {:else}
           <LoggedCard
             {item}
             auditIconTitle={true}
@@ -929,6 +959,7 @@
             {onOpenMovie}
             {onWatchStatus}
           />
+          {/if}
         {/each}
       </div>
     {:else}

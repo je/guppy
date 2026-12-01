@@ -665,6 +665,7 @@ async function lookupImdbTtFallback(title, year, director = '') {
     ...(targetYear ? [`"${cleanTitle}" film ${targetYear}`] : []),
     `"${cleanTitle}" film`
   ];
+  if (Date.now() < (globalThis.__guppyWikidataCooldownUntil || 0)) return [];
   const qIdSet = new Set();
   for (const srq of srQueries) {
     try {
@@ -674,7 +675,12 @@ async function lookupImdbTtFallback(title, year, director = '') {
       wdSearch.searchParams.set('srsearch', srq);
       wdSearch.searchParams.set('srlimit', '8');
       wdSearch.searchParams.set('format', 'json');
-      const sRes = await tauriFetch(wdSearch.toString(), { method: 'GET', headers: { Accept: 'application/json' } });
+      const sRes = await tauriFetch(wdSearch.toString(), { method: 'GET', headers: { Accept: 'application/json', 'Api-User-Agent': 'GuppyCatalog/1.0' } });
+      if (sRes.status === 429) {
+        globalThis.__guppyWikidataCooldownUntil = Date.now() + 5 * 60 * 1000;
+        lookupSucceeded = true;
+        break;
+      }
       if (!sRes.ok) throw new Error(`Wikidata search failed (${sRes.status}).`);
       const sData = await sRes.json();
       lookupSucceeded = true;
@@ -1368,7 +1374,10 @@ export async function enrichFilmBatch(list) {
   let localRows = [];
   try {
     const db = await initDb();
-    localRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, imdb_id_source, runtime, countries, genres, tags FROM wishlist_videos");
+    const mainRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, imdb_id_source, runtime, countries, genres, tags FROM wishlist_videos");
+    let uncatRows = [];
+    try { uncatRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, runtime, countries, genres, tmdb_keywords FROM uncataloged_titles"); } catch (_) {}
+    localRows = [...mainRows, ...uncatRows];
   } catch (_) {}
 
   const findLocalMeta = (item) => {
@@ -1607,6 +1616,7 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
     }
   } catch (_) {}
 
+  upsertUncatalogedTitles([...directed, ...acted, ...tvShows]).catch(() => {});
   return {
     id: activePerson.id,
     name: activePerson.name,
@@ -3181,8 +3191,9 @@ export async function backfillMissingMovieMetadata() {
       updatedAny = true;
     }
   }
-  if (lookupErrors.length > 0) {
-    throw new Error(`${lookupErrors.length} movie metadata lookup(s) failed. ${lookupErrors.slice(0, 3).join(' | ')}`);
+  const nonRateLimitErrors = lookupErrors.filter(msg => !/\(429\)/.test(msg));
+  if (nonRateLimitErrors.length > 0) {
+    throw new Error(`${nonRateLimitErrors.length} movie metadata lookup(s) failed. ${nonRateLimitErrors.slice(0, 3).join(' | ')}`);
   }
   return updatedAny;
 }
@@ -3936,34 +3947,81 @@ export async function ensurePersonsCached(personIds = [], onBatchUpdate = null) 
   return combined;
 }
 
+export async function getUncachedPersonsList() {
+  const db = await initDb();
+  let rows = [];
+  try {
+    rows = await db.select(`SELECT title, year, detail_json, episodes_json FROM wishlist_videos WHERE (detail_json IS NOT NULL AND TRIM(detail_json) != '') OR (episodes_json IS NOT NULL AND TRIM(episodes_json) != '')`);
+  } catch (_) {}
+  const byId = new Map();
+  const addPerson = (p, role, sampleTitle) => {
+    const pid = Number(p?.id);
+    if (!pid) return;
+    if (!byId.has(pid)) {
+      byId.set(pid, { id: pid, name: String(p.name || '').trim() || `Person #${pid}`, role: role || '', sampleTitle: sampleTitle || '' });
+    }
+  };
+  for (const r of rows) {
+    const label = r.year ? `${r.title} (${r.year})` : (r.title || '');
+    try {
+      if (r.detail_json) {
+        const d = JSON.parse(r.detail_json);
+        for (const p of (d.directorPeople || [])) addPerson(p, 'Director', label);
+        for (const p of (d.writerPeople || [])) addPerson(p, p.job || 'Writer', label);
+        for (const p of (d.dpPeople || [])) addPerson(p, 'Cinematography', label);
+        for (const p of (d.fullCast || [])) addPerson(p, p.character ? `Cast (${p.character})` : 'Cast', label);
+        for (const p of (d.fullCrew || [])) addPerson(p, p.job || p.department || 'Crew', label);
+      }
+      if (r.episodes_json) {
+        for (const ep of JSON.parse(r.episodes_json)) {
+          for (const gs of (ep?.guest_stars || [])) addPerson(gs, 'Guest Star', label);
+        }
+      }
+    } catch (_) {}
+  }
+  const ids = [...byId.keys()];
+  const existing = await getCachedPersonsMap(ids);
+  return ids
+    .filter(id => !existing[id] || !existing[id].synced_at)
+    .map(id => byId.get(id))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+}
+
 export async function backfillAllPersons(onProgress = null) {
   const db = await initDb();
   const rows = await db.select(`SELECT detail_json, episodes_json FROM wishlist_videos WHERE (detail_json IS NOT NULL AND TRIM(detail_json) != '') OR (episodes_json IS NOT NULL AND TRIM(episodes_json) != '')`);
-  const allIds = new Set();
+  const idToName = new Map();
   for (const r of rows) {
     try {
       if (r.detail_json) {
         const d = JSON.parse(r.detail_json);
         for (const list of [d.directorPeople, d.writerPeople, d.dpPeople, d.fullCast, d.fullCrew]) {
-          for (const p of (list || [])) if (Number(p?.id) > 0) allIds.add(Number(p.id));
+          for (const p of (list || [])) if (Number(p?.id) > 0) idToName.set(Number(p.id), p.name || idToName.get(Number(p.id)) || '');
         }
       }
       if (r.episodes_json) {
         for (const ep of JSON.parse(r.episodes_json)) {
-          for (const gs of (ep?.guest_stars || [])) if (Number(gs?.id) > 0) allIds.add(Number(gs.id));
+          for (const gs of (ep?.guest_stars || [])) if (Number(gs?.id) > 0) idToName.set(Number(gs.id), gs.name || idToName.get(Number(gs.id)) || '');
         }
       }
     } catch (_) {}
   }
-  const ids = [...allIds];
+  const ids = [...idToName.keys()];
   const existing = await getCachedPersonsMap(ids);
   const missing = ids.filter(id => !existing[id] || !existing[id].synced_at);
   let done = 0;
-  for (let i = 0; i < missing.length; i += 24) {
-    const batch = missing.slice(i, i + 24);
+  let loggedStart = false;
+  for (let i = 0; i < missing.length; i += 12) {
+    const batch = missing.slice(i, i + 12);
+    const sampleName = idToName.get(batch[batch.length - 1]) || '';
+    if (onProgress) onProgress(done, missing.length, sampleName, []);
     await ensurePersonsCached(batch);
     done = Math.min(missing.length, i + batch.length);
-    if (onProgress) onProgress(done, missing.length);
+    if (!loggedStart && done > 0) {
+      loggedStart = true;
+      await logActivity('Cached Persons', `${done} of ${missing.length} person(s)`, sampleName || 'Birthdays & Places');
+    }
+    if (onProgress) onProgress(done, missing.length, sampleName, batch);
   }
   if (done > 0) await logActivity('Cached Persons', `${done} person(s)`, 'Birthdays & Places');
   return { updated: done, total: ids.length };
@@ -3977,11 +4035,11 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
   try {
     if (Number(personId) > 0) {
       const rows = await db.select('SELECT * FROM persons WHERE person_id = ? LIMIT 1', [Number(personId)]);
-      personRow = rows || null;
+      personRow = rows?.[0] || null;
     }
     if (!personRow && needle) {
       const rows = await db.select('SELECT * FROM persons WHERE LOWER(name) = ? LIMIT 1', [needle]);
-      personRow = rows || null;
+      personRow = rows?.[0] || null;
     }
   } catch (_) {}
 
@@ -4061,4 +4119,195 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
     hasCachedCredits: Boolean(cachedCredits),
     isLocalSeed: !cachedCredits
   };
+}
+
+export async function upsertUncatalogedTitles(items = []) {
+  const valid = (items || []).filter(m => Number(m?.tmdb_id || m?.id) > 0 && (m?.title || m?.name));
+  if (valid.length === 0) return;
+  const db = await initDb();
+  try {
+    await db.execute(`CREATE TABLE IF NOT EXISTS uncataloged_titles (
+      tmdb_id INTEGER NOT NULL,
+      media_type TEXT NOT NULL DEFAULT 'movie',
+      title TEXT DEFAULT '',
+      year INTEGER DEFAULT 0,
+      release_date TEXT DEFAULT '',
+      poster_url TEXT DEFAULT '',
+      overview TEXT DEFAULT '',
+      director TEXT DEFAULT '',
+      cast_list TEXT DEFAULT '',
+      imdb_id TEXT DEFAULT '',
+      runtime INTEGER,
+      countries TEXT DEFAULT '',
+      genres TEXT DEFAULT '',
+      tmdb_keywords TEXT DEFAULT '',
+      detail_json TEXT DEFAULT '',
+      synced_at TEXT DEFAULT '',
+      PRIMARY KEY (tmdb_id, media_type)
+    )`);
+  } catch (_) {}
+  const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  for (const m of valid) {
+    const tid = Number(m.tmdb_id || m.id);
+    const mtype = (m.media_type || 'movie') === 'tv' ? 'tv' : 'movie';
+    const yr = Number(m.year) || (m.release_date ? Number(String(m.release_date).slice(0, 4)) : 0) || 0;
+    await db.execute(
+      `INSERT INTO uncataloged_titles (tmdb_id, media_type, title, year, release_date, poster_url, overview, director, cast_list, imdb_id, runtime, countries, genres, tmdb_keywords, detail_json, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
+         title = COALESCE(NULLIF(excluded.title, ''), uncataloged_titles.title),
+         year = CASE WHEN excluded.year > 0 THEN excluded.year ELSE uncataloged_titles.year END,
+         release_date = COALESCE(NULLIF(excluded.release_date, ''), uncataloged_titles.release_date),
+         poster_url = COALESCE(NULLIF(excluded.poster_url, ''), uncataloged_titles.poster_url),
+         overview = COALESCE(NULLIF(excluded.overview, ''), uncataloged_titles.overview),
+         director = COALESCE(NULLIF(excluded.director, ''), uncataloged_titles.director),
+         cast_list = COALESCE(NULLIF(excluded.cast_list, ''), uncataloged_titles.cast_list),
+         imdb_id = COALESCE(NULLIF(excluded.imdb_id, ''), uncataloged_titles.imdb_id),
+         runtime = COALESCE(excluded.runtime, uncataloged_titles.runtime),
+         countries = COALESCE(NULLIF(excluded.countries, ''), uncataloged_titles.countries),
+         genres = COALESCE(NULLIF(excluded.genres, ''), uncataloged_titles.genres),
+         tmdb_keywords = COALESCE(NULLIF(excluded.tmdb_keywords, ''), uncataloged_titles.tmdb_keywords),
+         detail_json = COALESCE(NULLIF(excluded.detail_json, ''), uncataloged_titles.detail_json),
+         synced_at = excluded.synced_at`,
+      [
+        tid, mtype, String(m.title || m.name || '').trim(), yr,
+        String(m.release_date || '').trim(), String(m.poster_url || '').trim(),
+        String(m.overview || '').trim(), String(m.director || '').trim(),
+        String(m.cast_list || '').trim(), String(m.imdb_id || '').trim(),
+        m.runtime ? Number(m.runtime) : null, String(m.countries || '').trim(),
+        String(m.genres || '').trim(), String(m.tmdb_keywords || '').trim(),
+        String(m.detail_json || '').trim(), nowStr
+      ]
+    ).catch(() => {});
+  }
+}
+
+export async function getUncatalogedTitle(tmdbId, mediaType = 'movie') {
+  const tid = Number(tmdbId);
+  if (!tid) return null;
+  const mtype = mediaType === 'tv' ? 'tv' : 'movie';
+  const db = await initDb();
+  try {
+    const rows = await db.select('SELECT * FROM uncataloged_titles WHERE tmdb_id = ? AND media_type = ? LIMIT 1', [tid, mtype]);
+    return rows?.[0] || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function matchesCatalogQuery(item, qText) {
+  let remaining = String(qText || '').toLowerCase().trim();
+  if (!remaining) return true;
+
+  // 0. Exact person tokens: dir:"Name" / cast:"Name"
+  let exactDir = null;
+  let exactCast = null;
+  remaining = remaining.replace(/\bdir:"([^"]+)"/gi, (_, name) => { exactDir = name.trim().toLowerCase(); return ' '; });
+  remaining = remaining.replace(/\bcast:"([^"]+)"/gi, (_, name) => { exactCast = name.trim().toLowerCase(); return ' '; });
+
+  if (exactDir) {
+    const dirSet = new Set(String(item.director || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+    if (item.detail_json && item.detail_json.includes('directorPeople')) {
+      try {
+        for (const p of (JSON.parse(item.detail_json).directorPeople || [])) {
+          if (p?.name) dirSet.add(String(p.name).trim().toLowerCase());
+        }
+      } catch (_) {}
+    }
+    if (!dirSet.has(exactDir)) return false;
+  }
+
+  if (exactCast) {
+    const castSet = new Set(String(item.cast_list || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+    if (item.detail_json && item.detail_json.includes('fullCast')) {
+      try {
+        for (const p of (JSON.parse(item.detail_json).fullCast || [])) {
+          if (p?.name) castSet.add(String(p.name).trim().toLowerCase());
+        }
+      } catch (_) {}
+    }
+    if (item.episodes_json && item.episodes_json.includes('guest_stars')) {
+      try {
+        for (const ep of JSON.parse(item.episodes_json)) {
+          for (const g of (ep.guest_stars || [])) {
+            if (g?.name) castSet.add(String(g.name).trim().toLowerCase());
+          }
+        }
+      } catch (_) {}
+    }
+    if (!castSet.has(exactCast)) return false;
+  }
+
+  // 1. Bracketed tag sets: [tag1, tag2, ...]
+  const requiredTags = [];
+  remaining = remaining.replace(/\[([^\]]+)\]/g, (_, inner) => {
+    for (const rawTag of inner.split(',')) {
+      const t = rawTag.trim();
+      if (t) requiredTags.push(t);
+    }
+    return ' ';
+  });
+
+  if (requiredTags.length > 0) {
+    const itemTags = [item.tags, item.tmdb_keywords, item.imdb_keywords, item.genres]
+      .filter(Boolean)
+      .join(',')
+      .toLowerCase()
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (!requiredTags.every(req => itemTags.includes(req))) return false;
+  }
+
+  // 2. Year range (1970-1980) / 1972-1973 or single parenthesized year (1971)
+  let yearMin = null;
+  let yearMax = null;
+  remaining = remaining.replace(/\(\s*((?:19|20)\d{2})(?:\s*[-–]\s*((?:19|20)\d{2}))?\s*\)/g, (_, y1, y2) => {
+    const a = Number(y1);
+    const b = y2 ? Number(y2) : a;
+    yearMin = Math.min(a, b);
+    yearMax = Math.max(a, b);
+    return ' ';
+  });
+  if (yearMin === null) {
+    remaining = remaining.replace(/\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b/g, (_, y1, y2) => {
+      const a = Number(y1);
+      const b = Number(y2);
+      yearMin = Math.min(a, b);
+      yearMax = Math.max(a, b);
+      return ' ';
+    });
+  }
+
+  if (yearMin !== null && yearMax !== null) {
+    const y = Number(item.year) || 0;
+    if (!y || y < yearMin || y > yearMax) return false;
+  }
+
+  // 3. Remaining free text
+  const textQuery = remaining.replace(/\s+/g, ' ').trim();
+  if (!textQuery) return true;
+
+  const hasStructuredConstraint = Boolean(exactDir || exactCast) || requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
+  if (hasStructuredConstraint) {
+    let altText = '';
+    if (item.detail_json && item.detail_json.includes('altTitles')) {
+      try { altText = (JSON.parse(item.detail_json).altTitles || []).map(a => a.title).join(', '); } catch (_) {}
+    }
+    return fuzzyTextIncludes(item.title, textQuery) || (altText && fuzzyTextIncludes(altText, textQuery));
+  }
+
+  let epGuestText = '';
+  if (item.episodes_json && item.episodes_json.includes('guest_stars')) {
+    try {
+      const eps = JSON.parse(item.episodes_json);
+      epGuestText = eps.flatMap(ep => (ep.guest_stars || []).map(g => g.name)).join(', ');
+    } catch (_) {}
+  }
+  return [
+    item.title,
+    item.director,
+    item.cast_list,
+    epGuestText
+  ].some(v => fuzzyTextIncludes(v, textQuery));
 }

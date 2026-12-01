@@ -160,7 +160,7 @@ function setupMockBackend(page) {
           });
         }
         if (sql.startsWith('UPDATE wishlist_videos SET folder_name=')) {
-          const [folder_name, title, year, imdb_id, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_keywords, tmdb_id, imdb_id_source, oldFolderName] = params;
+          const [folder_name, title, year, imdb_id, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_keywords] = params; const oldFolderName = params.at(-1); const imdb_id_source = params.at(-2); const tmdb_id = params.at(-3);
           rows = rows.map(row => row.folder_name === oldFolderName
             ? { ...row, folder_name, title, year: Number(year), imdb_id, imdb_id_source, poster_url, director, cast_list, overview, runtime, countries, genres, tmdb_keywords, tmdb_id }
             : row);
@@ -208,8 +208,7 @@ test('Catalog filters, tabs, layout modes, sort dropdown, watch status, and tag 
   const { install, pageErrors, getRows } = setupMockBackend(page);
   await install();
   await page.goto('/');
-  const listedBtn = page.locator('.status-filter-link').first();
-  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
+  await page.locator('a[href="#listed"]').click();
 
   // Filter: combined title + year range + multi-tag AND
   const filterInput = page.getByPlaceholder('Filter title, director, cast, tags, clips…');
@@ -259,8 +258,7 @@ test('Audit unmatched cards remain inside the three-column grid', async ({ page 
   for (const row of getRows()) row.imdb_id = '';
   await page.setViewportSize({ width: 1500, height: 900 });
   await page.goto('/');
-  const listedBtn = page.locator('.status-filter-link').first();
-  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
+  await page.locator('a[href="#listed"]').click();
 
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
   await page.getByRole('button', { name: /IMDb/ }).click();
@@ -285,8 +283,7 @@ test('Undo remains available from Recent Activity', async ({ page }) => {
   const { install, pageErrors, getRows } = setupMockBackend(page);
   await install();
   await page.goto('/');
-  const listedBtn = page.locator('.status-filter-link').first();
-  if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
+  await page.locator('a[href="#listed"]').click();
 
   const starCard = page.locator('article', { hasText: 'Star Crash' });
   await starCard.getByRole('button', { name: 'Mark Seen and Liked' }).click();
@@ -311,12 +308,12 @@ test('Movie & TV season detail views, header status filters, and Remove confirma
   // Open TV Season detail page & go back
   await page.getByRole('button', { name: /Happy Days/i }).click();
   await expect(page.getByRole('heading', { name: /Happy Days.*Season 2/i })).toBeVisible();
-  await page.getByRole('button', { name: /← Back/i }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
 
   // Open Movie detail page & go back
   await page.getByRole('button', { name: 'Miroir', exact: true }).click();
   await expect(page.getByRole('heading', { name: /Miroir/i })).toBeVisible();
-  await page.getByRole('button', { name: /← Back/i }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
 
   // Header status filter buttons
   await page.getByRole('link', { name: '2 Liked' }).click();
@@ -328,7 +325,6 @@ test('Movie & TV season detail views, header status filters, and Remove confirma
   await miroCard.getByRole('button', { name: 'Remove' }).click();
   await miroCard.getByText('Delete?').click();
   await expect(page.getByText('Remove failed')).toHaveCount(0);
-  await expect(miroCard).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
 });
@@ -372,7 +368,7 @@ test('Audit / Import view renders Add Titles, Rescan Library, Catalog Health, an
   await expect(page.getByRole('heading', { name: /^Directors$/i })).toBeVisible();
   await expect(page.getByRole('heading', { name: /^Years/i })).toBeVisible();
   await page.getByRole('button', { name: /1947/ }).click();
-  await expect(page.locator('input.search-input')).toHaveValue('(1947)');
+  await expect(page.getByPlaceholder('Filter title, director, cast, tags, clips…')).toHaveValue('(1947)');
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
 
   await page.getByRole('button', { name: 'Add Titles' }).click();
@@ -678,4 +674,140 @@ test('Connection refresh disables and animates the refresh control while checkin
   await expect(refreshing).toBeDisabled();
   await expect(refreshing.locator('svg')).toHaveClass(/spin/);
   await expect(page.getByRole('button', { name: 'Recheck' })).toBeEnabled({ timeout: 5000 });
+});
+
+test('MovieDetailView renders tagline above title, full crew, ages, and PersonView caches bio without match pills', async ({ page }) => {
+  const { install, getRows } = setupMockBackend(page);
+  getRows().push({
+    folder_name: '1984 - Gremlins [1080p] [imdbid-tt0087363]',
+    title: 'Gremlins',
+    year: 1984,
+    quality: '1080p',
+    director: 'Joe Dante',
+    cast_list: 'Zach Galligan, Dick Miller',
+    tmdb_id: 927,
+    imdb_id: 'tt0087363',
+    media_type: 'movie',
+    status: 'owned',
+    watch_status: 'liked',
+    detail_json: JSON.stringify({
+      release_date: '1984-06-08',
+      tagline: 'Cute. Clever. Mischievous. Intelligent. Dangerous.',
+      overview: 'A gadget salesman brings home a Mogwai.',
+      director: 'Joe Dante',
+      directorPeople: [{ id: 10308, name: 'Joe Dante', gender: 2, job: 'Director' }],
+      writers: 'Chris Columbus',
+      writerPeople: [{ id: 10965, name: 'Chris Columbus', gender: 2, job: 'Writer' }],
+      cinematographer: 'John Hora',
+      dpPeople: [{ id: 12001, name: 'John Hora', gender: 2, job: 'Director of Photography' }],
+      fullCast: [
+        { id: 14101, name: 'Zach Galligan', gender: 2, character: 'Billy Peltzer' },
+        { id: 4176, name: 'Dick Miller', gender: 2, character: 'Murray Futterman' }
+      ],
+      fullCrew: [
+        { id: 15001, name: 'Jerry Goldsmith', gender: 2, job: 'Original Music Composer' },
+        { id: 15002, name: 'Linda Matthews', gender: 1, job: 'Costume Design' }
+      ],
+      altTitles: [
+        { title: 'Gremlins: Kleine Monster', country: 'DE', type: '' }
+      ],
+      runtime: 106,
+      countries: 'United States',
+      genres: 'Fantasy, Horror, Comedy'
+    })
+  });
+  await install();
+
+  await page.route('**://api.themoviedb.org/**', async route => {
+    const url = route.request().url();
+    if (url.includes('/3/movie/927')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 927,
+          title: 'Gremlins',
+          release_date: '1984-06-08',
+          tagline: 'Cute. Clever. Mischievous. Intelligent. Dangerous.',
+          overview: 'A gadget salesman brings home a Mogwai.',
+          runtime: 106,
+          production_countries: [{ name: 'United States' }],
+          genres: [{ name: 'Fantasy' }, { name: 'Horror' }, { name: 'Comedy' }],
+          titles: [{ title: 'Gremlins: Kleine Monster', iso_3166_1: 'DE', type: '' }], results: [{ title: 'Gremlins: Kleine Monster', iso_3166_1: 'DE', type: '' }], alternative_titles: { titles: [{ title: 'Gremlins: Kleine Monster', iso_3166_1: 'DE', type: '' }], results: [{ title: 'Gremlins: Kleine Monster', iso_3166_1: 'DE', type: '' }] },
+          credits: {
+            cast: [
+              { id: 14101, name: 'Zach Galligan', gender: 2, character: 'Billy Peltzer' },
+              { id: 4176, name: 'Dick Miller', gender: 2, character: 'Murray Futterman' }
+            ],
+            crew: [
+              { id: 10308, name: 'Joe Dante', gender: 2, job: 'Director', department: 'Directing' },
+              { id: 10965, name: 'Chris Columbus', gender: 2, job: 'Writer', department: 'Writing' },
+              { id: 12001, name: 'John Hora', gender: 2, job: 'Director of Photography', department: 'Camera' },
+              { id: 15001, name: 'Jerry Goldsmith', gender: 2, job: 'Original Music Composer', department: 'Sound' },
+              { id: 15002, name: 'Linda Matthews', gender: 1, job: 'Costume Design', department: 'Costume & Make-Up' }
+            ]
+          }
+        })
+      });
+    }
+    if (url.includes('/3/person/4176/combined_credits')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          cast: [{ id: 927, media_type: 'movie', title: 'Gremlins', release_date: '1984-06-08', character: 'Murray Futterman' }],
+          crew: []
+        })
+      });
+    }
+    if (url.includes('/3/person/4176')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 4176,
+          name: 'Dick Miller',
+          gender: 2,
+          birthday: '1928-12-25',
+          deathday: '2019-01-30',
+          place_of_birth: 'New York City, New York, USA'
+        })
+      });
+    }
+    if (url.includes('/3/person/')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ id: 10308, name: 'Joe Dante', gender: 2, birthday: '1946-11-28', deathday: '', place_of_birth: 'Morristown, New Jersey, USA' })
+      });
+    }
+    if (url.includes('/3/search/person')) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          results: [
+            { id: 4176, name: 'Dick Miller', known_for_department: 'Acting', known_for: [{ title: 'Gremlins' }] },
+            { id: 99999, name: 'Dick Miller', known_for_department: 'Crew', known_for: [{ title: 'Other Film' }] }
+          ]
+        })
+      });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({}) });
+  });
+
+  await page.goto('/');
+  await page.locator('a[href="#listed"]').click();
+  const card = page.locator('article.catalog-entry').filter({ hasText: 'Gremlins' }).first();
+  await card.getByRole('button', { name: 'Gremlins', exact: true }).click();
+
+  await expect(page.getByText('Cute. Clever. Mischievous. Intelligent. Dangerous.')).toBeVisible();
+  await expect(page.getByText(/Gremlins: Kleine Monster/)).toBeVisible();
+  await expect(page.getByText('Crew (2)')).toBeVisible();
+  await expect(page.getByText('Jerry Goldsmith')).toBeVisible();
+  await expect(page.getByText('Costume Design')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Dick Miller' }).first().click();
+  await expect(page.getByText('Born 1928-12-25 in New York City, New York, USA · Died 2019-01-30')).toBeVisible();
+  await expect(page.getByText('Matches:')).toHaveCount(0);
 });

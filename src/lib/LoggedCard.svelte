@@ -528,7 +528,7 @@
             </span>
           </div>
         </div>
-            {#if item.runtime || item.countries || item.genres}<div class="spec-strip" style="margin: 2px 0 4px;">{#if item.runtime}<span>{item.runtime} min</span>{/if}{#if item.countries}<span class="spec-item">{item.countries}</span>{/if}{#if item.genres}<span class="spec-item">{item.genres}</span>{/if}</div>{/if}
+            {#if item.runtime || item.countries || item.genres}<div class="spec-strip" style="margin: 2px 0 4px;">{#if item.runtime}<span>{item.runtime} min</span>{/if}{#if item.countries}<span class="spec-item">{item.countries}</span>{/if}{#if item.genres}<span class="spec-item">{#each item.genres.split(',').map(s => s.trim()).filter(Boolean) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click|stopPropagation={() => onTagClick?.(g.toLowerCase())}>{g}</button>{/each}</span>{/if}</div>{/if}
             {#if item.director || item.cast_list}
             <div class="credits">
                 {#if item.director}

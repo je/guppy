@@ -12,7 +12,7 @@
   import GuppyHeader from '$lib/GuppyHeader.svelte';
   import { discoverImportFolder } from '$lib/importDiscovery.js';
   import { scanLibrary } from '$lib/libraryScan.js';
-  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies } from '$lib/guppyStore.js';
+  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies , matchesCatalogQuery } from '$lib/guppyStore.js';
 
   let viewMode = 'collection';
   let catalogShuffleSeed = Math.random();
@@ -640,7 +640,10 @@
   let catalogTypeFilter = 'all';
   let catalogCollectionFilter = 'collected';
   let catalogSearchFilter = '';
-  function applyCatalogFilter(q, appendTag = false) {
+  let tempIncludeAdult = false;
+  $: if (!catalogSearchFilter) tempIncludeAdult = false;
+  function applyCatalogFilter(q, appendTag = false, collectionMode = null, includeAdult = false) {
+    tempIncludeAdult = Boolean(includeAdult);
     const nextRaw = String(q || '').trim();
     if (appendTag && /^\[[^\]]+\]$/.test(nextRaw)) {
       const addTag = nextRaw.slice(1, -1).trim();
@@ -657,7 +660,7 @@
     }
     watchFilter = 'all';
     catalogTypeFilter = 'all';
-    catalogCollectionFilter = 'collected';
+    catalogCollectionFilter = collectionMode || ((nextRaw.startsWith('[') || /^year:/i.test(nextRaw) || /^\(\d{4}\)$/.test(nextRaw)) ? 'all' : 'collected');
     activeMovie = null;
     activePersonData = null;
     viewMode = 'collection';
@@ -672,10 +675,7 @@
     if (catalogTypeFilter === 'tv' && item.media_type !== 'tv') return false;
     if (catalogCollectionFilter === 'collected' && item.status === 'wanted') return false;
     if (catalogCollectionFilter === 'wanted' && item.status !== 'wanted') return false;
-    const q = catalogSearchFilter.toLowerCase().trim();
-    if (!q) return true;
-    return [item.title, item.director, item.cast_list, item.tags, item.clips, item.episodes_json, String(item.year)]
-      .some(v => v?.toLowerCase().includes(q));
+    return matchesCatalogQuery(item, catalogSearchFilter);
   });
 
   $: listedCount = catalogCountPool.length;
@@ -715,7 +715,7 @@
   }
 
   $: filterRequestsAdult = /\[\s*[^\]]*\badult\b[^\]]*\]/i.test(catalogSearchFilter || '');
-  $: effectiveAdultMode = !isRemote && (showAdultOnly || filterRequestsAdult);
+  $: effectiveAdultMode = !isRemote && (showAdultOnly || filterRequestsAdult || tempIncludeAdult);
   $: adultFilteredEntries = databaseEntries.filter(item => {
     const hasAdultTag = (item.tags || '').toLowerCase().split(',').map(t => t.trim()).includes('adult');
     return effectiveAdultMode ? hasAdultTag : !hasAdultTag;
@@ -868,12 +868,12 @@
     onMountDrive={handleMountDrive}
     onRefresh={handleRefreshConnection}
     onSwitchAudit={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; viewMode = 'split'; }}
-    onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = ''; viewMode = 'collection'; }}
+    onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; tempIncludeAdult = false; watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = ''; viewMode = 'collection'; }}
     onAdultMousedown={startAdultHold}
     onAdultMouseup={cancelAdultHold}
     onAdultMouseleave={cancelAdultHold}
     onCatalogAuditToggle={handleCatalogAuditToggle}
-    onWatchFilter={(filter) => { watchFilter = filter; activeMovie = null; viewMode = 'collection'; }}
+    onWatchFilter={(filter) => { tempIncludeAdult = false; watchFilter = filter; activeMovie = null; viewMode = 'collection'; }}
     onStatistics={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = activeAuditHealthFilter === 'stats' ? '' : 'stats'; }}
     onFileLibrary={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; }}
     onPickImport={pickImportFolder}
@@ -1101,7 +1101,7 @@
     <HelpView />
   {:else}
     <AuditorView
-      onFilterCatalog={(q, appendTag = false) => applyCatalogFilter(q, appendTag)}
+      onFilterCatalog={(q, appendTag = false, collectionMode = null, includeAdult = false) => applyCatalogFilter(q, appendTag, collectionMode, includeAdult)}
       onLookupMore={(key, nextLimit) => handleLookup(key, '', '', '', '', nextLimit)}
       {orphans}
       {databaseEntries}

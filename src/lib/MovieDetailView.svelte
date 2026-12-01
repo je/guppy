@@ -3,7 +3,7 @@
   import { autoGrow } from '$lib/autoGrow.js';
   import Icon from '$lib/Icon.svelte';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
-  import { getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
+  import { getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, upsertUncatalogedTitles, getUncatalogedTitle, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
 
   export let movie;
   export let onDrive = true;
@@ -649,7 +649,7 @@
         <div class="spec-strip">
           {#if extra?.runtime}<span>{extra.runtime} min</span>{/if}
           {#if extra?.countries}<span class="spec-item">{extra.countries}</span>{/if}
-          {#if extra?.genres}<span class="spec-item">{extra.genres}</span>{/if}
+          {#if extra?.genres}<span class="spec-item">{#each extra.genres.split(',').map(s => s.trim()).filter(Boolean) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click={() => onFilterCatalog?.(`[${g.toLowerCase()}]`)}>{g}</button>{/each}</span>{/if}
         </div>
       {/if}
 

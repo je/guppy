@@ -5,6 +5,7 @@
   export let connStatus = { mode: 'checking', serverUrl: '', serverOk: false, driveMounted: false };
   export let mountingDrive = false;
   export let refreshingConnection = false;
+  export let activeBackfillText = '';
   export let showAdultOnly = false;
   export let adultProgress = 0;
   export let watchFilter = 'all';
@@ -71,12 +72,13 @@
       <button
         type="button"
         class="icon-btn"
-        style="width: 16px; height: 24px; padding: 0; margin: 0; justify-content: flex-start;"
+        style="width: {activeBackfillText ? 'auto' : '16px'}; height: 24px; padding: 0; margin: 0; justify-content: flex-start; gap: 5px;"
         on:click={onSwitchAudit}
-        title="Switch to Audit & Import"
+        title={activeBackfillText ? `Audit running: ${activeBackfillText}` : 'Switch to Audit & Import'}
         aria-label="Switch to Audit and Import"
       >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg>
+        {#if activeBackfillText}<span class="mono muted" style="font-size: 0.74rem; white-space: nowrap;">{activeBackfillText}</span>{/if}
       </button>
     {:else}
       <button
@@ -99,7 +101,7 @@
     {:else if viewMode === 'split' && !isRemote}
       <button type="button" class="{!showBulkForm && !showHelp && importQueue.length === 0 && !activeAuditHealthFilter ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onFileLibrary}>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>
-        <span>Audit</span>
+        <span>{activeBackfillText ? `Audit (${activeBackfillText})` : 'Audit'}</span>
       </button>
       <button type="button" class="{!showBulkForm && importQueue.length === 0 && activeAuditHealthFilter === 'stats' ? 'btn-primary' : 'btn-secondary'} g-st-678404" on:click={onStatistics}>
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>

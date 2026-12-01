@@ -295,14 +295,16 @@ test('Critical regressions stay guarded across components', () => {
   assert.ok(!av.includes('targetKey.includes(k)'), 'AuditorView findLogEntry must not use loose substring matching');
 
   const cv = fs.readFileSync('src/lib/CollectionView.svelte', 'utf8');
-  assert.ok(cv.includes('requiredTags'), 'CollectionView must support [tag1, tag2] multi-tag filter');
-  assert.ok(cv.includes('yearMin'), 'CollectionView must support YYYY-YYYY year range filter');
+  const storeSrc = fs.readFileSync('src/lib/guppyStore.js', 'utf8');
+  assert.ok(cv.includes('matchesCatalogQuery') && storeSrc.includes('requiredTags'), 'CollectionView must support [tag1, tag2] multi-tag filter');
+  assert.ok(cv.includes('matchesCatalogQuery') && storeSrc.includes('yearMin'), 'CollectionView must support YYYY-YYYY year range filter');
 });
 
 test('CollectionView imports fuzzyTextIncludes and has no undefined helpers', () => {
   const cv = fs.readFileSync('src/lib/CollectionView.svelte', 'utf8');
-  assert.ok(cv.includes("import { fuzzyTextIncludes } from '$lib/guppyStore.js';"), 'CollectionView must import fuzzyTextIncludes');
-  assert.ok(cv.includes('fuzzyTextIncludes(v, textQuery)'), 'CollectionView must call fuzzyTextIncludes');
+  const storeSrc = fs.readFileSync('src/lib/guppyStore.js', 'utf8');
+  assert.ok(cv.includes('fuzzyTextIncludes') && cv.includes('matchesCatalogQuery'), 'CollectionView must import fuzzyTextIncludes and matchesCatalogQuery');
+  assert.ok(storeSrc.includes('fuzzyTextIncludes(v, textQuery)'), 'matchesCatalogQuery must call fuzzyTextIncludes');
 });
 
 test('searchUniversal builds valid image.tmdb.org poster URLs and resolves missing IMDb IDs', async () => {
@@ -775,4 +777,107 @@ test('normalizeQualityResolution and mergeSourceWithResolution preserve source t
   assert.equal(store.mergeSourceWithResolution('BluRay-1080p', '480p'), 'BluRay-480p');
   assert.equal(store.mergeSourceWithResolution('DVDRip', '480p'), 'DVDRip-480p');
   assert.equal(store.mergeSourceWithResolution('', '1080p'), '1080p');
+});
+
+test('computeAgeAtRelease calculates exact age at release and handles partial/invalid dates', () => {
+  assert.equal(store.computeAgeAtRelease('1940-04-25', '1979-10-19'), 39);
+  assert.equal(store.computeAgeAtRelease('1940-04-25', '1979-03-01'), 38);
+  assert.equal(store.computeAgeAtRelease('1940-04-25', '1979'), 39);
+  assert.equal(store.computeAgeAtRelease('', '1979-10-19'), null);
+  assert.equal(store.computeAgeAtRelease('1940-04-25', ''), null);
+});
+
+test('upsertUncatalogedTitles and getUncatalogedTitle persist and coalesce metadata', async () => {
+  const uncatStore = new Map();
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        const q = String(args?.query || '');
+        const v = args?.values || [];
+        if (q.includes('INSERT INTO uncataloged_titles')) {
+          const key = `${v[0]}:${v[1]}`;
+          const prev = uncatStore.get(key) || {};
+          uncatStore.set(key, {
+            tmdb_id: v[0],
+            media_type: v[1],
+            title: v[2] || prev.title || '',
+            year: v[3] > 0 ? v[3] : (prev.year || 0),
+            release_date: v[4] || prev.release_date || '',
+            poster_url: v[5] || prev.poster_url || '',
+            overview: v[6] || prev.overview || '',
+            director: v[7] || prev.director || '',
+            cast_list: v[8] || prev.cast_list || '',
+            imdb_id: v[9] || prev.imdb_id || '',
+            runtime: v[10] ?? prev.runtime ?? null,
+            countries: v[11] || prev.countries || '',
+            genres: v[12] || prev.genres || '',
+            tmdb_keywords: v[13] || prev.tmdb_keywords || '',
+            detail_json: v[14] || prev.detail_json || '',
+            synced_at: v[15]
+          });
+          return { rowsAffected: 1 };
+        }
+        if (q.includes('SELECT * FROM uncataloged_titles WHERE tmdb_id = ?')) {
+          const row = uncatStore.get(`${v[0]}:${v[1]}`);
+          return row ? [row] : [];
+        }
+        return [];
+      }
+    }
+  };
+  try {
+    await store.upsertUncatalogedTitles([{ id: 4242, media_type: 'movie', title: 'Test Uncataloged', year: 1978, director: 'John Carpenter', countries: 'United States' }]);
+    await store.upsertUncatalogedTitles([{ id: 4242, media_type: 'movie', title: 'Test Uncataloged', runtime: 91, genres: 'Horror' }]);
+    const saved = await store.getUncatalogedTitle(4242, 'movie');
+    assert.equal(saved.director, 'John Carpenter');
+    assert.equal(saved.countries, 'United States');
+    assert.equal(saved.runtime, 91);
+    assert.equal(saved.genres, 'Horror');
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('buildLocalPersonFilmography hydrates cached bio, credits_json, and local catalog matches', async () => {
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        const q = String(args?.query || '');
+        if (q.includes('SELECT * FROM persons')) {
+          return [{
+            person_id: 4176,
+            name: 'Dick Miller',
+            gender: 2,
+            birthday: '1928-12-25',
+            deathday: '2019-01-30',
+            place_of_birth: 'New York City, New York, USA',
+            credits_json: JSON.stringify({
+              directed: [],
+              acted: [{ id: 927, title: 'Gremlins', year: 1984, release_date: '1984-06-08' }],
+              tvShows: [],
+              matches: []
+            })
+          }];
+        }
+        return [];
+      }
+    }
+  };
+  try {
+    const res = await store.buildLocalPersonFilmography('Dick Miller', 4176, [
+      { id: 1, tmdb_id: 1122, media_type: 'movie', title: 'A Bucket of Blood', year: 1959, cast_list: 'Dick Miller', folder_name: '1959 - A Bucket of Blood [1080p]' }
+    ]);
+    assert.equal(res.gender, 2);
+    assert.equal(res.birthday, '1928-12-25');
+    assert.equal(res.deathday, '2019-01-30');
+    assert.equal(res.place_of_birth, 'New York City, New York, USA');
+    assert.equal(res.hasCachedCredits, true);
+    assert.equal(res.acted.length, 2);
+    assert.equal(res.acted[0].title, 'Gremlins');
+    assert.equal(res.acted[1].title, 'A Bucket of Blood');
+  } finally {
+    globalThis.window = origWindow;
+  }
 });

@@ -37,7 +37,7 @@
   export let onWatchStatus;
   export let onOpenMovie;
 
-  let visibleActed = 24;
+  let visibleActed = 100;
   $: pGenderColor = Number(personData?.gender) === 1 ? '#b84a68' : (Number(personData?.gender) === 2 ? '#2b5b84' : (Number(personData?.gender) === 3 ? '#6b4c8a' : '#111'));
   let loadingMore = false;
   let lastPersonId = null;
@@ -230,9 +230,8 @@
       <h2 style="color: {pGenderColor};">{personData?.name || (loading ? 'Loading…' : 'Filmography')}</h2>
       {#if personData?.birthday || personData?.deathday || personData?.place_of_birth}
         <div class="muted" style="font-style: normal; font-size: 0.84rem; margin-top: 2px;">
-          {#if personData.birthday}Born {personData.birthday}{/if}
-          {#if personData.deathday}{personData.birthday ? ' · ' : ''}Died {personData.deathday}{/if}
-          {#if personData.place_of_birth}{(personData.birthday || personData.deathday) ? ' · ' : ''}{personData.place_of_birth}{/if}
+          {#if personData.birthday}Born {personData.birthday}{/if}{#if personData.place_of_birth}{personData.birthday ? ' in ' : 'From '}{personData.place_of_birth}{/if}
+          {#if personData.deathday}{(personData.birthday || personData.place_of_birth) ? ' · ' : ''}Died {personData.deathday}{/if}
         </div>
       {/if}
     </div>
@@ -284,7 +283,7 @@
       <h3>{filteredDirected.length} Directed by {personData.name}</h3>
       <div class="grid-3">
         {#each filteredDirected.filter(f => !isHiddenAdultMatch(f, 'movie')) as film (film.id)}
-          {@const dbMatch = justRemovedIds.has(film.id) ? null : getCatalogMatch(film, databaseEntries).at(0)}
+          {@const dbMatch = justRemovedIds.has(film.id) ? null : (film.folder_name ? databaseEntries.find(d => d.folder_name === film.folder_name) : null) || getCatalogMatch(film, databaseEntries).at(0)}
           {#if dbMatch}
             <LoggedCard
               item={dbMatch}
@@ -360,6 +359,21 @@
                       </span>
                     </div>
                   </div>
+                  {#if film.runtime || film.countries || film.genres}
+                    <div class="spec-strip" style="margin: 2px 0 4px;">
+                      {#if film.runtime}<span>{film.runtime} min</span>{/if}
+                      {#if film.countries}<span class:spec-item={Boolean(film.runtime)}>{film.countries}</span>{/if}
+                      {#if film.genres}<span class:spec-item={Boolean(film.runtime || film.countries)}>{film.genres}</span>{/if}
+                    </div>
+                  {/if}
+                  {#if film.tmdb_keywords || film.tags}
+                    {@const kws = [...new Set([...String(film.tags || '').split(','), ...String(film.tmdb_keywords || '').split(',')].map(s => s.trim()).filter(Boolean))].slice(0, 8)}
+                    {#if kws.length > 0}
+                      <div class="suggest-row" style="margin: 2px 0 4px;">
+                        {#each kws as kw}<span class="tax-pill">{kw}</span>{/each}
+                      </div>
+                    {/if}
+                  {/if}
                   {#if film.director || film.cast_list}
                     {@const topActors = (film.cast_list || '').split(',').map(s => s.trim()).filter(Boolean).slice(0, 4)}
                     <div class="credits">
@@ -367,14 +381,14 @@
                         <span>Dir. </span>
                         {#each film.director.split(',').map(s => s.trim()).filter(Boolean) as dir, i}
                           {#if i > 0}, {/if}
-                          <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir)}>{dir}</button>
+                          <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, null, film.title)}>{dir}</button>
                         {/each}
                       {/if}
                       {#if film.director && topActors.length > 0} · {/if}
                       {#if topActors.length > 0}
                         {#each topActors as actor, i}
                           {#if i > 0}, {/if}
-                          <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor)}>{actor}</button>
+                          <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, null, film.title)}>{actor}</button>
                         {/each}
                       {/if}
                     </div>
@@ -398,9 +412,14 @@
     {/if}
 
     {#if filteredActed.length > 0}
-      <h3>{filteredActed.length} Film Credits</h3>
+      {@const orderedActed = [...filteredActed].sort((a, b) => {
+        const am = getCatalogMatch(a, databaseEntries).length > 0 ? 0 : 1;
+        const bm = getCatalogMatch(b, databaseEntries).length > 0 ? 0 : 1;
+        return am - bm;
+      })}
+      <h3>{orderedActed.length} Film Credits</h3>
       <div class="grid-3">
-        {#each filteredActed.slice(0, visibleActed) as film (film.id)}
+        {#each orderedActed.slice(0, visibleActed) as film (film.id)}
           {@const dbMatch = justRemovedIds.has(film.id) ? null : getCatalogMatch(film, databaseEntries).at(0)}
           {#if dbMatch}
             <LoggedCard
