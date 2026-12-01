@@ -12,7 +12,7 @@
   import GuppyHeader from '$lib/GuppyHeader.svelte';
   import { discoverImportFolder } from '$lib/importDiscovery.js';
   import { scanLibrary } from '$lib/libraryScan.js';
-  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, VIDEO_EXTS, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies , matchesCatalogQuery } from '$lib/guppyStore.js';
+  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, RECORDS_ROOT, VIDEO_EXTS, AUDIO_EXTS, parseAudioFolderName, searchMusicBrainz, fetchEnrichedRecord, saveRecordToLibrary, saveWantedRecord, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies , matchesCatalogQuery } from '$lib/guppyStore.js';
 
   let viewMode = 'collection';
   let catalogShuffleSeed = Math.random();
@@ -193,7 +193,7 @@
       const snapshot = await scanLibrary({
         initDb,
         readDir,
-        roots: { movies: THE_MOVIES_ROOT, media: MEDIA_ROOT, tv: TV_ROOT },
+        roots: { movies: THE_MOVIES_ROOT, media: MEDIA_ROOT, tv: TV_ROOT, records: RECORDS_ROOT },
         isRemote,
         reconcileTvEpisodesOnDisk
       });
@@ -227,6 +227,8 @@
       const result = await discoverImportFolder(selected, inputs, {
         readDir,
         videoExts: VIDEO_EXTS,
+        audioExts: AUDIO_EXTS,
+        parseAudioFolderName,
         inferMetadata,
         inferFolder,
         parseLooseTvFilename,
@@ -255,6 +257,7 @@
       : null;
     const mediaType = mediaOverride || cur?.media_type || dbItem?.media_type || 'movie';
     const isTv = mediaType === 'tv';
+    const isAudio = mediaType === 'audio';
 
     const title = t || cur?.title || dbItem?.title;
     const year = y || cur?.year || dbItem?.year;
@@ -287,11 +290,13 @@
         }
         return;
       }
-      const res = isTv
-        ? await searchTmdbTv(title, year, { includeSeasonDetails: !lightweight })
-        : await searchTmdb(title, year, director, limit, { includeEnrichment: !lightweight });
+      const res = isAudio
+        ? await searchMusicBrainz(title, year, director, limit)
+        : isTv
+          ? await searchTmdbTv(title, year, { includeSeasonDetails: !lightweight })
+          : await searchTmdb(title, year, director, limit, { includeEnrichment: !lightweight });
       searchResults = { ...searchResults, [key]: res };
-      if (res.length === 0) statusMsg = `No ${isTv ? 'TV' : 'movie'} matches found. Check the title/year and try again.`;
+      if (res.length === 0) statusMsg = `No ${isAudio ? 'record' : isTv ? 'TV' : 'movie'} matches found. Check the title/artist/year and try again.`;
     } catch (err) { statusMsg = `Lookup failed: ${err}`; }
     finally { loadingLookup = { ...loadingLookup, [key]: false }; }
   }
@@ -317,6 +322,31 @@
 
   async function handleSelect(key, movie) {
     const cur = Reflect.get(inputs, key) || {};
+
+    if (movie.media_type === 'audio') {
+      loadingLookup = { ...loadingLookup, [key]: true };
+      try {
+        const enriched = await fetchEnrichedRecord(movie);
+        inputs = {
+          ...inputs,
+          [key]: {
+            ...cur,
+            ...enriched,
+            media_type: 'audio',
+            year: enriched.year || cur.year || '',
+            quality: cur.quality || ''
+          }
+        };
+        const next = { ...searchResults };
+        Reflect.deleteProperty(next, key);
+        searchResults = next;
+      } catch (err) {
+        saveErrors = { ...saveErrors, [key]: `Record lookup failed: ${err}` };
+      } finally {
+        loadingLookup = { ...loadingLookup, [key]: false };
+      }
+      return;
+    }
 
     if (movie.media_type === 'tv') {
       const seasonNum = Number(movie.season_number) || Number(cur.season_number) || 1;
@@ -392,13 +422,15 @@
       saveErrors = { ...saveErrors, [item.key]: 'Enter both Title and Year.' };
       return;
     }
-    if (Reflect.get(searchResults, item.key)?.length > 0 && !entry.poster_url && !entry.imdb_id) {
+    if (Reflect.get(searchResults, item.key)?.length > 0 && !entry.poster_url && !entry.imdb_id && !entry.mbid) {
       saveErrors = { ...saveErrors, [item.key]: "Select a match below first." };
       return;
     }
     saveErrors = { ...saveErrors, [item.key]: '' };
     try {
-      if (entry.media_type === 'tv') {
+      if (entry.media_type === 'audio') {
+        await saveRecordToLibrary(item, entry);
+      } else if (entry.media_type === 'tv') {
         await saveTvSeasonToLibrary(item, entry);
       } else {
         await saveToLibrary(item, entry);
@@ -673,6 +705,7 @@
   $: catalogCountPool = (adultFilteredEntries.length > 0 ? adultFilteredEntries : visibleEntries).filter(item => {
     if (catalogTypeFilter === 'movie' && (item.media_type || 'movie') !== 'movie') return false;
     if (catalogTypeFilter === 'tv' && item.media_type !== 'tv') return false;
+    if (catalogTypeFilter === 'audio' && item.media_type !== 'audio') return false;
     if (catalogCollectionFilter === 'collected' && item.status === 'wanted') return false;
     if (catalogCollectionFilter === 'wanted' && item.status !== 'wanted') return false;
     return matchesCatalogQuery(item, catalogSearchFilter);

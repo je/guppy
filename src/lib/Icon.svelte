@@ -3,7 +3,12 @@
   export let size = 13;
 </script>
 
-{#if name === 'tv'}
+{#if name === 'disc'}
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="10"/>
+    <circle cx="12" cy="12" r="3"/>
+  </svg>
+{:else if name === 'tv'}
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <rect width="20" height="15" x="2" y="7" rx="2" ry="2"/>
     <polyline points="17 2 12 7 7 2"/>

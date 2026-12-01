@@ -6,8 +6,10 @@ export const TMDB_API_KEY = GUPPY_CONFIG.tmdbApiKey;
 export const MEDIA_ROOT = GUPPY_CONFIG.artFilmsRoot;
 export const THE_MOVIES_ROOT = GUPPY_CONFIG.theMoviesRoot;
 export const TV_ROOT = GUPPY_CONFIG.tvRoot;
+export const RECORDS_ROOT = GUPPY_CONFIG.recordsRoot;
 export const DELETED_ROOT = GUPPY_CONFIG.deletedRoot;
 export const VIDEO_EXTS = GUPPY_CONFIG.videoExts;
+export const AUDIO_EXTS = GUPPY_CONFIG.audioExts;
 
 export function notifyRemoteClients() {
   window.fetch(`${GUPPY_CONFIG.serverUrl}/api/notify`, {
@@ -185,6 +187,7 @@ export function isAdultEntry(item) {
 export function getMediaRoot(itemOrMeta) {
   if (!itemOrMeta) return THE_MOVIES_ROOT;
   if (itemOrMeta.media_type === "tv") return TV_ROOT;
+  if (itemOrMeta.media_type === "audio") return RECORDS_ROOT;
   return isAdultEntry(itemOrMeta) ? MEDIA_ROOT : THE_MOVIES_ROOT;
 }
 
@@ -1904,21 +1907,37 @@ export async function writeJellyfinSidecars(folderPath, entry) {
     ...(entry.clips || '').split(',').map(s => s.trim())
   ].filter(Boolean);
 
-  const nfoXml = [
-    '<?xml version="1.0" encoding="utf-8" standalone="yes"?>',
-    '<movie>',
-    `  <title>${esc(entry.title)}</title>`,
-    entry.year ? `  <year>${esc(entry.year)}</year>` : '',
-    entry.overview ? `  <plot>${esc(entry.overview)}</plot>` : '',
-    entry.imdb_id ? `  <imdbid>${esc(entry.imdb_id)}</imdbid>` : '',
-    entry.imdb_id ? `  <uniqueid type="imdb" default="true">${esc(entry.imdb_id)}</uniqueid>` : '',
-    ...directors.map(d => `  <director>${esc(d)}</director>`),
-    ...actors.map(a => `  <actor><name>${esc(a)}</name></actor>`),
-    ...tags.map(t => `  <tag>${esc(t)}</tag>`),
-    '</movie>'
-  ].filter(Boolean).join('\n');
+  const isAudio = entry.media_type === 'audio';
+  const genres = (entry.genres || '').split(',').map(s => s.trim()).filter(Boolean);
+  const nfoXml = isAudio
+    ? [
+        '<?xml version="1.0" encoding="utf-8" standalone="yes"?>',
+        '<album>',
+        `  <title>${esc(entry.title)}</title>`,
+        entry.year ? `  <year>${esc(entry.year)}</year>` : '',
+        entry.overview ? `  <review>${esc(entry.overview)}</review>` : '',
+        entry.mbid ? `  <musicbrainzreleasegroupid>${esc(entry.mbid)}</musicbrainzreleasegroupid>` : '',
+        ...directors.map(a => `  <artist>${esc(a)}</artist>`),
+        ...directors.map(a => `  <albumartist>${esc(a)}</albumartist>`),
+        ...genres.map(g => `  <genre>${esc(g)}</genre>`),
+        ...tags.map(t => `  <tag>${esc(t)}</tag>`),
+        '</album>'
+      ].filter(Boolean).join('\n')
+    : [
+        '<?xml version="1.0" encoding="utf-8" standalone="yes"?>',
+        '<movie>',
+        `  <title>${esc(entry.title)}</title>`,
+        entry.year ? `  <year>${esc(entry.year)}</year>` : '',
+        entry.overview ? `  <plot>${esc(entry.overview)}</plot>` : '',
+        entry.imdb_id ? `  <imdbid>${esc(entry.imdb_id)}</imdbid>` : '',
+        entry.imdb_id ? `  <uniqueid type="imdb" default="true">${esc(entry.imdb_id)}</uniqueid>` : '',
+        ...directors.map(d => `  <director>${esc(d)}</director>`),
+        ...actors.map(a => `  <actor><name>${esc(a)}</name></actor>`),
+        ...tags.map(t => `  <tag>${esc(t)}</tag>`),
+        '</movie>'
+      ].filter(Boolean).join('\n');
 
-  await writeTextFile(`${folderPath}/movie.nfo`, nfoXml);
+  await writeTextFile(`${folderPath}/${isAudio ? 'album.nfo' : 'movie.nfo'}`, nfoXml);
 
   if (entry.poster_url) {
     const imgRes = await tauriFetch(entry.poster_url, {
@@ -1929,7 +1948,7 @@ export async function writeJellyfinSidecars(folderPath, entry) {
       throw new Error(`Poster HTTP ${imgRes.status} for ${entry.poster_url}`);
     }
     const bytes = new Uint8Array(await imgRes.arrayBuffer());
-    await writeFile(`${folderPath}/poster.jpg`, bytes);
+    await writeFile(`${folderPath}/${isAudio ? 'cover.jpg' : 'poster.jpg'}`, bytes);
   }
 }
 
@@ -1972,7 +1991,7 @@ export async function scanMissingSidecarsOnDisk(databaseEntries, diskFolders) {
           const base = getMediaRoot(entry);
           const entries = await readDir(`${base}/${entry.folder_name}`);
           const names = entries.map(f => f.name.toLowerCase());
-          const hasPoster = names.includes('poster.jpg') || names.includes('poster.png');
+          const hasPoster = names.includes('poster.jpg') || names.includes('poster.png') || names.includes('cover.jpg') || names.includes('cover.png');
           const hasNfo = names.some(n => n.endsWith('.nfo'));
           if (!hasPoster || !hasNfo) {
             missing.push({
@@ -2340,7 +2359,7 @@ export async function removeMovieFromLibrary(folderName, isOnDisk = false, targe
   }
   const info = rows.at(0);
   const rootDir = getMediaRoot(rows.at(0) || {});
-  const candidatePaths = [rootDir, THE_MOVIES_ROOT, TV_ROOT, MEDIA_ROOT].map(r => `${r}/${folderName}`);
+  const candidatePaths = [rootDir, THE_MOVIES_ROOT, TV_ROOT, MEDIA_ROOT, RECORDS_ROOT].map(r => `${r}/${folderName}`);
   let sourcePath = `${rootDir}/${folderName}`;
   let trashPath = '';
   for (const p of candidatePaths) {
@@ -3480,11 +3499,13 @@ export async function mountSharedDrive() {
   return await invoke('mount_shared_drive');
 }
 
-export async function playInVlc(folderName, specificFileName = '', isTv = false) {
+export async function playInVlc(folderName, specificFileName = '', mediaTypeOrIsTv = false) {
   if (!folderName) return;
+  const isAudio = mediaTypeOrIsTv === 'audio';
+  const isTv = mediaTypeOrIsTv === true || mediaTypeOrIsTv === 'tv';
   try {
-    let rootDir = isTv ? TV_ROOT : THE_MOVIES_ROOT;
-    if (!isTv && !(await exists(`${rootDir}/${folderName}`).catch(() => false))) {
+    let rootDir = isAudio ? RECORDS_ROOT : isTv ? TV_ROOT : THE_MOVIES_ROOT;
+    if (!isAudio && !isTv && !(await exists(`${rootDir}/${folderName}`).catch(() => false))) {
       rootDir = MEDIA_ROOT;
     }
     const folderPath = `${rootDir}/${folderName}`;
@@ -3492,6 +3513,8 @@ export async function playInVlc(folderName, specificFileName = '', isTv = false)
 
     if (specificFileName) {
       targetPath = `${folderPath}/${specificFileName}`;
+    } else if (isAudio) {
+      targetPath = folderPath;
     } else {
       const entries = await readDir(folderPath);
       const videoFile = entries
@@ -4310,4 +4333,155 @@ export function matchesCatalogQuery(item, qText) {
     item.cast_list,
     epGuestText
   ].some(v => fuzzyTextIncludes(v, textQuery));
+}
+
+export function inferAudioQuality(audioFiles = []) {
+  const names = (Array.isArray(audioFiles) ? audioFiles : []).map(f => String(typeof f === 'string' ? f : f?.name || '').toLowerCase());
+  if (names.some(n => n.endsWith('.flac'))) return 'FLAC';
+  if (names.some(n => n.endsWith('.alac'))) return 'ALAC';
+  if (names.some(n => n.endsWith('.wav'))) return 'WAV';
+  if (names.some(n => n.endsWith('.aiff') || n.endsWith('.aif'))) return 'AIFF';
+  if (names.some(n => n.endsWith('.wv'))) return 'WavPack';
+  if (names.some(n => n.endsWith('.ape'))) return 'APE';
+  if (names.some(n => n.endsWith('.opus'))) return 'OPUS';
+  if (names.some(n => n.endsWith('.ogg'))) return 'OGG';
+  if (names.some(n => n.endsWith('.m4a') || n.endsWith('.aac'))) return 'AAC';
+  if (names.some(n => n.endsWith('.mp3'))) return 'MP3';
+  return '';
+}
+
+export function parseAudioFolderName(folderName, audioFiles = []) {
+  let raw = String(folderName || '').trim();
+  const mbidMatch = raw.match(/\[mbid-([0-9a-f-]{36})\]/i);
+  const mbid = mbidMatch ? mbidMatch.at(1).toLowerCase() : '';
+  let quality = '';
+  for (const m of raw.matchAll(/\[([^\]]+)\]/g)) {
+    const inner = m.at(1).trim();
+    if (!/^mbid-/i.test(inner) && /\b(flac|alac|wav|aiff|mp3|320|v0|v2|aac|ogg|opus|24-?bit|16-?bit|cd|vinyl|web)\b/i.test(inner)) {
+      quality = inner; break;
+    }
+  }
+  if (!quality) quality = inferAudioQuality(audioFiles);
+  let cleaned = raw.replace(/\[[^\]]*\]/g, '').trim();
+  let year = '', artist = '', title = cleaned;
+  const canonical = cleaned.match(/^((?:19|20)\d{2})\s+-\s+(.+?)\s+-\s+(.+)$/);
+  if (canonical) {
+    year = canonical.at(1); artist = canonical.at(2).trim(); title = canonical.at(3).trim();
+  } else {
+    const ayt = cleaned.match(/^(.+?)\s+-\s+\(?((?:19|20)\d{2})\)?\s*(?:-\s*)?(.+)$/);
+    if (ayt) { artist = ayt.at(1).trim(); year = ayt.at(2); title = ayt.at(3).trim(); }
+    else {
+      const yp = cleaned.match(/\(\s*((?:19|20)\d{2})\s*\)/);
+      if (yp) { year = yp.at(1); cleaned = cleaned.replace(/\(\s*(?:19|20)\d{2}\s*\)/, '').trim(); }
+      const parts = cleaned.split(/\s+-\s+/);
+      if (parts.length >= 2) { artist = parts.at(0).trim(); title = parts.slice(1).join(' - ').trim(); }
+      else { title = cleaned; }
+    }
+  }
+  return { title: title || folderName, year, director: artist, quality, mbid, media_type: 'audio' };
+}
+
+export function buildRecordFolderName({ year = '', artist = '', title = '', quality = '', mbid = '' }) {
+  const safe = (s) => String(s || '').replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+  const head = [safe(year), safe(artist), safe(title) || 'Untitled'].filter(Boolean).join(' - ');
+  return `${head}${safe(quality) ? ` [${safe(quality)}]` : ''}${safe(mbid) ? ` [mbid-${safe(mbid).toLowerCase()}]` : ''}`;
+}
+
+let lastMbRequestAt = 0;
+async function mbFetchJson(url) {
+  const wait = Math.max(0, 1050 - (Date.now() - lastMbRequestAt));
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastMbRequestAt = Date.now();
+  const res = await tauriFetch(url, { method: 'GET', headers: { Accept: 'application/json', 'User-Agent': 'GuppyMediaCatalog/1.0 (https://github.com)' } });
+  if (!res.ok) throw new Error(`MusicBrainz HTTP ${res.status}`);
+  return await res.json();
+}
+
+export async function searchMusicBrainz(title, year = '', artist = '', limit = 8) {
+  const cleanTitle = String(title || '').trim(), cleanArtist = String(artist || '').trim(), cleanYear = String(year || '').trim();
+  if (!cleanTitle && !cleanArtist) return [];
+  const clauses = [];
+  if (cleanTitle) clauses.push(`releasegroup:"${cleanTitle.replace(/"/g, '')}"`);
+  if (cleanArtist) clauses.push(`artist:"${cleanArtist.replace(/"/g, '')}"`);
+  if (/^(?:19|20)\d{2}$/.test(cleanYear)) clauses.push(`firstreleasedate:${cleanYear}*`);
+  const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/`);
+  u.searchParams.set('query', clauses.join(' AND '));
+  u.searchParams.set('limit', String(limit));
+  u.searchParams.set('fmt', 'json');
+  const data = await mbFetchJson(u.toString());
+  return (data?.['release-groups'] || []).map(rg => {
+    const mbid = String(rg.id || '').toLowerCase();
+    const artistName = (rg['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim();
+    const relYear = String(rg['first-release-date'] || '').slice(0, 4);
+    const genres = [rg['primary-type'] || '', ...(rg['secondary-types'] || []), ...(rg.tags || []).slice(0, 6).map(t => t.name)].filter(Boolean).join(', ');
+    return {
+      id: mbid, mbid, media_type: 'audio', title: rg.title || cleanTitle, year: relYear || cleanYear,
+      director: artistName || cleanArtist, genres,
+      tmdb_keywords: (rg.tags || []).slice(0, 10).map(t => t.name).filter(Boolean).join(', '),
+      poster_url: mbid ? `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500` : '',
+      overview: [rg['primary-type'], ...(rg['secondary-types'] || [])].filter(Boolean).join(' · ')
+    };
+  });
+}
+
+export async function fetchEnrichedRecord(record) {
+  const mbid = String(record?.mbid || record?.id || '').trim().toLowerCase();
+  if (!mbid) return record;
+  try {
+    const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/${mbid}`);
+    u.searchParams.set('inc', 'artists+releases+tags+genres');
+    u.searchParams.set('fmt', 'json');
+    const rg = await mbFetchJson(u.toString());
+    const artistName = (rg['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim() || record.director || '';
+    const relYear = String(rg['first-release-date'] || '').slice(0, 4) || record.year || '';
+    const genres = [...new Set([rg['primary-type'] || '', ...(rg['secondary-types'] || []), ...(rg.genres || []).map(g => g.name), ...(rg.tags || []).slice(0, 8).map(t => t.name)].filter(Boolean))].join(', ');
+    const releases = (rg.releases || []).slice().sort((a, b) => String(a.date || '9999').localeCompare(String(b.date || '9999')));
+    let tracks = [];
+    if (releases?.id) {
+      const ru = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release/${releases.id}`);
+      ru.searchParams.set('inc', 'recordings'); ru.searchParams.set('fmt', 'json');
+      const rd = await mbFetchJson(ru.toString()).catch(() => null);
+      let idx = 0;
+      for (const m of (rd?.media || [])) {
+        for (const tr of (m.tracks || [])) {
+          idx += 1;
+          const ms = Number(tr.length) || 0;
+          tracks.push({ episode_number: idx, season_number: Number(m.position) || 1, name: tr.title || `Track ${idx}`, runtime: ms ? `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}` : '', file_name: '', watch_status: '' });
+        }
+      }
+    }
+    return { ...record, mbid, media_type: 'audio', title: rg.title || record.title || '', year: relYear, director: artistName, genres, tmdb_keywords: (rg.tags || []).slice(0, 12).map(t => t.name).filter(Boolean).join(', '), poster_url: `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500`, episodes: tracks };
+  } catch (_) { return { ...record, mbid, media_type: 'audio' }; }
+}
+
+export async function saveRecordToLibrary(item, entry) {
+  const db = await initDb();
+  const enriched = entry.mbid ? await fetchEnrichedRecord(entry) : entry;
+  const folderName = buildRecordFolderName({ year: enriched.year, artist: enriched.director, title: enriched.title, quality: enriched.quality, mbid: enriched.mbid });
+  await mkdir(RECORDS_ROOT, { recursive: true }).catch(() => {});
+  const destFolder = `${RECORDS_ROOT}/${folderName}`;
+  if (item?.sourcePath && item.sourcePath !== destFolder) await rename(item.sourcePath, destFolder);
+  else await mkdir(destFolder, { recursive: true }).catch(() => {});
+  const diskFiles = (item?.files || []).map(f => f.name);
+  let tracks = Array.isArray(enriched.episodes) && enriched.episodes.length > 0
+    ? enriched.episodes.map((t, idx) => ({ ...t, file_name: diskFiles[idx] || t.file_name || '' }))
+    : diskFiles.map((fn, idx) => ({ episode_number: idx + 1, season_number: 1, name: fn.replace(/^.*\//, '').replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, ''), runtime: '', file_name: fn, watch_status: '' }));
+  const nowStr = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  await db.execute(
+    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, mbid, poster_url, director, overview, status, tags, clips, watch_status, media_type, episodes_json, genres, tmdb_keywords, collected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'owned', ?, '', ?, 'audio', ?, ?, ?, ?)`,
+    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', enriched.watch_status || '', JSON.stringify(tracks), enriched.genres || '', enriched.tmdb_keywords || '', nowStr]
+  );
+  try { await writeJellyfinSidecars(destFolder, { ...enriched, media_type: 'audio', folder_name: folderName }); } catch (_) {}
+  return await logActivity('Added Record', `${enriched.director ? enriched.director + ' - ' : ''}${enriched.title}`, enriched.year ? String(enriched.year) : '');
+}
+
+export async function saveWantedRecord(record) {
+  const db = await initDb();
+  const enriched = record.mbid ? await fetchEnrichedRecord(record) : record;
+  const folderName = buildRecordFolderName({ year: enriched.year, artist: enriched.director, title: enriched.title, quality: enriched.quality, mbid: enriched.mbid });
+  await db.execute(
+    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, mbid, poster_url, director, overview, status, tags, clips, watch_status, media_type, episodes_json, genres, tmdb_keywords) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'wanted', ?, '', '', 'audio', ?, ?, ?)`,
+    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', JSON.stringify(enriched.episodes || []), enriched.genres || '', enriched.tmdb_keywords || '']
+  );
+  return await logActivity('Added Wanted Record', `${enriched.director ? enriched.director + ' - ' : ''}${enriched.title}`, enriched.year ? String(enriched.year) : '');
 }

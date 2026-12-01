@@ -68,6 +68,7 @@
   function matchesBaseFilters(item, tFilter, cFilter, qText) {
     if (tFilter === 'movie' && (item.media_type || 'movie') !== 'movie') return false;
     if (tFilter === 'tv' && item.media_type !== 'tv') return false;
+    if (tFilter === 'audio' && item.media_type !== 'audio') return false;
     if (cFilter === 'collected' && item.status === 'wanted') return false;
     if (cFilter === 'wanted' && item.status !== 'wanted') return false;
     return matchesCatalogQuery(item, qText);
@@ -128,6 +129,10 @@
         <button type="button" class:active={typeFilter === 'tv'} on:click={() => typeFilter = 'tv'}>
           <Icon name="tv" size={12} />
           <span>TV</span>
+        </button>
+        <button type="button" class:active={typeFilter === 'audio'} on:click={() => typeFilter = 'audio'}>
+          <Icon name="disc" size={12} />
+          <span>Records</span>
         </button>
       </div>
 

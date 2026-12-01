@@ -1,9 +1,13 @@
+const DEFAULT_AUDIO_EXTS = ['.flac', '.alac', '.wav', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.aiff', '.wma', '.wv', '.ape'];
+
 export async function discoverImportFolder(selected, existingInputs, {
   readDir,
   videoExts,
+  audioExts = DEFAULT_AUDIO_EXTS,
   inferMetadata,
   inferFolder,
   parseLooseTvFilename,
+  parseAudioFolderName = null,
   probePath = null,
   mergeSourceWithResolution = null
 }) {
@@ -36,6 +40,8 @@ export async function discoverImportFolder(selected, existingInputs, {
 
     let subTvFiles = [];
     let subParsedTv = null;
+    let subAudioFiles = [];
+    let subParsedAudio = null;
     if (entry.isDirectory) {
       const subEntries = await readDir(`${selected}/${entry.name}`).catch(() => []);
       const subVideos = subEntries.filter(se =>
@@ -43,6 +49,30 @@ export async function discoverImportFolder(selected, existingInputs, {
         !se.name.startsWith('.') &&
         videoExts.some(ext => se.name.toLowerCase().endsWith(ext))
       );
+      const directAudios = subEntries.filter(se =>
+        !se.isDirectory &&
+        !se.name.startsWith('.') &&
+        audioExts.some(ext => se.name.toLowerCase().endsWith(ext))
+      );
+      const discDirs = subEntries.filter(se => se.isDirectory && /^(?:disc|cd|disk)\s*\d+/i.test(se.name.trim()));
+      const discAudios = [];
+      for (const dd of discDirs) {
+        const dEntries = await readDir(`${selected}/${entry.name}/${dd.name}`).catch(() => []);
+        for (const df of dEntries) {
+          if (!df.isDirectory && !df.name.startsWith('.') && audioExts.some(ext => df.name.toLowerCase().endsWith(ext))) {
+            discAudios.push({ name: `${dd.name}/${df.name}`, sourcePath: `${selected}/${entry.name}/${dd.name}/${df.name}` });
+          }
+        }
+      }
+      if (subVideos.length === 0 && (directAudios.length > 0 || discAudios.length > 0)) {
+        subAudioFiles = [
+          ...directAudios.map(f => ({ name: f.name, sourcePath: `${selected}/${entry.name}/${f.name}` })),
+          ...discAudios
+        ].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+        subParsedAudio = parseAudioFolderName
+          ? parseAudioFolderName(entry.name, subAudioFiles.map(f => f.name))
+          : { title: entry.name, year: '', director: '', quality: '', mbid: '', media_type: 'audio' };
+      }
       const parsedSubs = subVideos
         .map(file => ({ file, tv: parseLooseTvFilename(file.name, entry.name) }))
         .filter(item => item.tv);
@@ -61,13 +91,23 @@ export async function discoverImportFolder(selected, existingInputs, {
       name: entry.name,
       isDirectory: entry.isDirectory,
       sourcePath: `${selected}/${entry.name}`,
-      ...(subTvFiles.length > 0 ? { files: subTvFiles } : {})
+      ...(subTvFiles.length > 0 ? { files: subTvFiles } : subAudioFiles.length > 0 ? { files: subAudioFiles } : {})
     });
     if (!Reflect.get(inputs, key)) {
       Reflect.set(
         inputs,
         key,
-        subParsedTv
+        subParsedAudio
+          ? {
+              title: subParsedAudio.title,
+              year: subParsedAudio.year,
+              director: subParsedAudio.director || '',
+              quality: subParsedAudio.quality || '',
+              mbid: subParsedAudio.mbid || '',
+              media_type: 'audio',
+              watch_status: ''
+            }
+          : subParsedTv
           ? {
               title: subParsedTv.title,
               year: subParsedTv.year,

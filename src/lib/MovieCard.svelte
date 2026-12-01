@@ -186,10 +186,10 @@
   }
 </script>
 
-<article class="entry-row" class:is-ready={Boolean(data?.poster_url || data?.imdb_id || data?.overview)}>
+<article class="entry-row" class:is-ready={Boolean(data?.poster_url || data?.imdb_id || data?.mbid || data?.overview)}>
   <div class="row-main">
     {#if data?.poster_url}
-      <img src={data.poster_url} alt="Poster" class="poster" />
+      <img src={data.poster_url} alt="Poster" class="poster" style={data?.media_type === 'audio' ? 'aspect-ratio: 1 / 1; height: auto;' : ''} />
     {:else}
       <div class="poster-blank">No Poster</div>
     {/if}
@@ -324,18 +324,19 @@
             class="btn-secondary"
             style="display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 0; border-right: none; flex-shrink: 0;"
             on:click={() => {
-              data.media_type = data.media_type === 'tv' ? 'movie' : 'tv';
+              const curType = data.media_type || 'movie';
+              data.media_type = curType === 'movie' ? 'tv' : curType === 'tv' ? 'audio' : 'movie';
               if (data.media_type === 'tv' && !data.season_number) data.season_number = 1;
             }}
-            title={data.media_type === 'tv' ? 'TV Season (click to switch to Movie)' : 'Movie (click to switch to TV Season)'}
-            aria-label={data.media_type === 'tv' ? 'TV Season' : 'Movie'}
+            title={data.media_type === 'audio' ? 'Record (click to switch to Movie)' : data.media_type === 'tv' ? 'TV Season (click to switch to Record)' : 'Movie (click to switch to TV Season)'}
+            aria-label={data.media_type === 'audio' ? 'Record' : data.media_type === 'tv' ? 'TV Season' : 'Movie'}
           >
-            <Icon name={data.media_type === 'tv' ? 'tv' : 'movie'} size={14} />
+            <Icon name={data.media_type === 'audio' ? 'disc' : data.media_type === 'tv' ? 'tv' : 'movie'} size={14} />
           </button>
           <input
             type="text"
             style="flex: 1; min-width: 160px; width: 100%;"
-            placeholder="title (year) [director]"
+            placeholder={data.media_type === 'audio' ? 'album (year) [artist]' : 'title (year) [director]'}
             bind:value={lookupQuery}
             on:keydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyLookupQuery(); } }}
           />
@@ -504,7 +505,7 @@
               {#if match.season_number}
                 <span class="tag">Season {match.season_number}</span>
               {/if}
-              <span class="mono">({match.release_date?.slice(0, 4) || 'n.d.'})</span>
+              <span class="mono">({match.year || match.release_date?.slice(0, 4) || 'n.d.'})</span>{#if match.media_type === 'audio' && match.director} <span class="muted">· {match.director}</span>{/if}
             </div>
             {#if match.media_type === 'tv' && match.seasons?.length > 0}
               <div class="season-badges g-st-ad95c7">

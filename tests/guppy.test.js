@@ -79,8 +79,9 @@ test('database migrations upgrade legacy tables, preserve rows, and run idempote
   assert.ok(videoColumns.includes('imdb_id_source'));
   assert.ok(videoColumns.includes('episodes_json'));
   assert.ok(activityColumns.includes('undo_payload'));
-  assert.equal(versions.length, 5);
-  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 5 }, (_, i) => i + 1));
+  assert.ok(videoColumns.includes('mbid'));
+  assert.equal(versions.length, 6);
+  assert.deepEqual(versions.map(row => row.version), Array.from({ length: 6 }, (_, i) => i + 1));
   sqlite.close();
 });
 
@@ -880,4 +881,132 @@ test('buildLocalPersonFilmography hydrates cached bio, credits_json, and local c
   } finally {
     globalThis.window = origWindow;
   }
+});
+
+test('audio record helpers parse canonical folders, infer audio quality, and resolve RECORDS_ROOT', () => {
+  const parsed = store.parseAudioFolderName(
+    '1975 - Patti Smith - Horses [FLAC] [mbid-38e3d970-926d-38f8-a169-094326939a17]',
+    ['01 - Gloria.flac']
+  );
+  assert.equal(parsed.media_type, 'audio');
+  assert.equal(parsed.year, '1975');
+  assert.equal(parsed.director, 'Patti Smith');
+  assert.equal(parsed.title, 'Horses');
+  assert.equal(parsed.quality, 'FLAC');
+  assert.equal(parsed.mbid, '38e3d970-926d-38f8-a169-094326939a17');
+
+  const loose = store.parseAudioFolderName('Broadcast - Tender Buttons (2005)', ['01 - I Found the F.mp3']);
+  assert.equal(loose.director, 'Broadcast');
+  assert.equal(loose.title, 'Tender Buttons');
+  assert.equal(loose.year, '2005');
+  assert.equal(loose.quality, 'MP3');
+
+  assert.equal(
+    store.buildRecordFolderName({ year: 1975, artist: 'Patti Smith', title: 'Horses', quality: 'FLAC', mbid: '38e3d970-926d-38f8-a169-094326939a17' }),
+    '1975 - Patti Smith - Horses [FLAC] [mbid-38e3d970-926d-38f8-a169-094326939a17]'
+  );
+  assert.equal(store.getMediaRoot({ media_type: 'audio' }), store.RECORDS_ROOT);
+});
+
+test('library scan and import discovery detect audio records and multi-disc album folders', async () => {
+  const { sqlite, db } = createTestDatabase();
+  await runDbMigrations(db);
+  await db.execute(
+    `INSERT INTO wishlist_videos (folder_name, title, year, director, status, media_type, mbid) VALUES (?, ?, ?, ?, 'owned', 'audio', ?)`,
+    ['1975 - Patti Smith - Horses [FLAC] [mbid-38e3d970-926d-38f8-a169-094326939a17]', 'Horses', 1975, 'Patti Smith', '38e3d970-926d-38f8-a169-094326939a17']
+  );
+
+  const dirMap = {
+    '/movies': [],
+    '/adult': [],
+    '/tv': [],
+    '/records': [
+      { name: '1975 - Patti Smith - Horses [FLAC] [mbid-38e3d970-926d-38f8-a169-094326939a17]', isDirectory: true },
+      { name: '1971 - Can - Tago Mago [FLAC]', isDirectory: true }
+    ],
+    '/import': [
+      { name: 'Can - Tago Mago (1971)', isDirectory: true }
+    ],
+    '/import/Can - Tago Mago (1971)': [
+      { name: 'Disc 1', isDirectory: true }
+    ],
+    '/import/Can - Tago Mago (1971)/Disc 1': [
+      { name: '01 - Paperhouse.flac', isDirectory: false }
+    ]
+  };
+  const readDir = async (p) => dirMap[p] || [];
+
+  const snap = await libraryScan.scanLibrary({
+    initDb: async () => db,
+    readDir,
+    roots: { movies: '/movies', media: '/adult', tv: '/tv', records: '/records' },
+    isRemote: false,
+    reconcileTvEpisodesOnDisk: async () => {}
+  });
+  assert.ok(snap.diskFolders.includes('1975 - Patti Smith - Horses [FLAC] [mbid-38e3d970-926d-38f8-a169-094326939a17]'));
+  assert.deepEqual(snap.orphans, ['1971 - Can - Tago Mago [FLAC]']);
+  assert.equal(snap.orphanRoots['1971 - Can - Tago Mago [FLAC]'], '/records');
+  assert.equal(snap.orphanMediaTypes['1971 - Can - Tago Mago [FLAC]'], 'audio');
+
+  const discovered = await importDiscovery.discoverImportFolder('/import', {}, {
+    readDir,
+    videoExts: store.VIDEO_EXTS,
+    audioExts: store.AUDIO_EXTS,
+    inferMetadata: store.inferMetadata,
+    inferFolder: store.inferFolder,
+    parseLooseTvFilename: store.parseLooseTvFilename,
+    parseAudioFolderName: store.parseAudioFolderName
+  });
+  assert.equal(discovered.items.length, 1);
+  assert.equal(discovered.items.at(0).files.length, 1);
+  const input = discovered.inputs['import:Can - Tago Mago (1971)'];
+  assert.equal(input.media_type, 'audio');
+  assert.equal(input.director, 'Can');
+  assert.equal(input.title, 'Tago Mago');
+  assert.equal(input.year, '1971');
+  assert.equal(input.quality, 'FLAC');
+  sqlite.close();
+});
+
+test('searchMusicBrainz builds Cover Art Archive URLs and Tauri HTTP allows MusicBrainz + Cover Art Archive', async () => {
+  const cap = JSON.parse(fs.readFileSync('src-tauri/capabilities/default.json', 'utf8'));
+  const httpAllow = cap.permissions.find(p => typeof p === 'object' && p.identifier === 'http:default').allow.map(e => e.url);
+  assert.ok(httpAllow.includes('https://musicbrainz.org**'));
+  assert.ok(httpAllow.includes('https://coverartarchive.org**'));
+  assert.ok(httpAllow.includes('https://*.archive.org/**'));
+
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({
+        'release-groups': [{
+          id: '38e3d970-926d-38f8-a169-094326939a17',
+          title: 'Horses',
+          'first-release-date': '1975-11-10',
+          'primary-type': 'Album',
+          'artist-credit': [{ name: 'Patti Smith' }],
+          tags: [{ name: 'punk' }, { name: 'art punk' }]
+        }]
+      })
+    })
+  };
+  try {
+    const results = await store.searchMusicBrainz('Horses', '1975', 'Patti Smith');
+    assert.equal(results.length, 1);
+    assert.equal(results.at(0).media_type, 'audio');
+    assert.equal(results.at(0).director, 'Patti Smith');
+    assert.equal(results.at(0).poster_url, 'https://coverartarchive.org/release-group/38e3d970-926d-38f8-a169-094326939a17/front-500');
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('matchesCatalogQuery enforces exact dir:"..." and cast:"..." credits without fuzzy collisions', () => {
+  const kenFilm = { title: 'The Devils', director: 'Ken Russell', cast_list: 'Oliver Reed, Vanessa Redgrave', year: 1971 };
+  const karenFilm = { title: 'Some Indie Film', director: 'Karen Russell', cast_list: '', year: 2010 };
+  assert.equal(store.matchesCatalogQuery(kenFilm, 'dir:"Ken Russell"'), true);
+  assert.equal(store.matchesCatalogQuery(karenFilm, 'dir:"Ken Russell"'), false);
+  assert.equal(store.matchesCatalogQuery(kenFilm, 'cast:"Oliver Reed"'), true);
+  assert.equal(store.matchesCatalogQuery(karenFilm, 'cast:"Oliver Reed"'), false);
 });

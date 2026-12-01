@@ -6,6 +6,7 @@
   import { getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, upsertUncatalogedTitles, getUncatalogedTitle, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
 
   export let movie;
+  $: isAudio = movie?.media_type === 'audio';
   export let onDrive = true;
   export let onBack;
   export let onPersonClick;
@@ -445,7 +446,10 @@
         </button>
       {/if}
 
-      {#if movie.imdb_id}
+      {#if isAudio && movie.mbid}
+            <a class="ext-link" href={`https://musicbrainz.org{movie.mbid}`} target="_blank" rel="noreferrer">MusicBrainz ↗</a>
+          {/if}
+          {#if movie.imdb_id}
         <button
           type="button"
           class="icon-btn"
@@ -796,7 +800,7 @@
                     <button
                     type="button"
                     class="icon-btn"
-                    on:click={() => playInVlc(movie.folder_name, ep.file_name, true)}
+                    on:click={() => playInVlc(movie.folder_name, ep.file_name, isAudio ? 'audio' : true)}
                     title="Play {ep.file_name} in VLC"
                     aria-label="Play episode in VLC"
                     >

@@ -122,6 +122,19 @@ const migrations = [
     async up(db) {
       await addMissingColumns(db, 'wishlist_videos', [['tmdb_synced_at', "TEXT DEFAULT ''"]]);
     }
+  },
+  {
+    version: 6,
+    name: 'audio-records-and-mbid',
+    async up(db) {
+      await addMissingColumns(db, 'wishlist_videos', [['mbid', "TEXT DEFAULT ''"]]);
+      const rows = await db.select(`SELECT id, folder_name FROM wishlist_videos WHERE mbid IS NULL OR TRIM(mbid) = ''`);
+      for (const row of rows) {
+        const match = String(row.folder_name || '').match(/\[mbid-([0-9a-f-]{36})\]/i);
+        if (!match) continue;
+        await db.execute(`UPDATE wishlist_videos SET mbid = ?, media_type = 'audio' WHERE id = ?`, [match[1].toLowerCase(), row.id]);
+      }
+    }
   }
 ];
 

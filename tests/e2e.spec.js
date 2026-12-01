@@ -102,7 +102,7 @@ function setupMockBackend(page) {
           const table = sql.match(/pragma_table_info\('([^']+)'\)/)?.[1];
           const names = table === 'activity_log'
             ? ['id', 'created_at', 'action', 'title', 'detail', 'undo_payload']
-            : ['id', 'folder_name', 'title', 'year', 'quality', 'imdb_id', 'imdb_id_source', 'poster_url', 'director', 'cast_list', 'overview', 'status', 'tags', 'clips', 'watch_status', 'media_type', 'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres'];
+            : ['id', 'folder_name', 'title', 'year', 'quality', 'imdb_id', 'imdb_id_source', 'poster_url', 'director', 'cast_list', 'overview', 'status', 'tags', 'clips', 'watch_status', 'media_type', 'season_number', 'episodes_json', 'tmdb_id', 'runtime', 'countries', 'genres', 'collected_at', 'tmdb_keywords', 'tmdb_synced_at', 'mbid'];
           return route.fulfill({
             status: 200,
             contentType: 'application/json',
