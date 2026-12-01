@@ -1010,3 +1010,9 @@ test('matchesCatalogQuery enforces exact dir:"..." and cast:"..." credits withou
   assert.equal(store.matchesCatalogQuery(kenFilm, 'cast:"Oliver Reed"'), true);
   assert.equal(store.matchesCatalogQuery(karenFilm, 'cast:"Oliver Reed"'), false);
 });
+
+test('adult-tagged TV seasons resolve to MEDIA_ROOT (/art-films) instead of TV_ROOT', () => {
+  assert.equal(store.getMediaRoot({ media_type: 'tv', tags: 'adult' }), store.MEDIA_ROOT);
+  assert.equal(store.getMediaRoot({ media_type: 'tv', tags: 'erotica, adult' }), store.MEDIA_ROOT);
+  assert.equal(store.getMediaRoot({ media_type: 'tv', tags: 'sitcom' }), store.TV_ROOT);
+});

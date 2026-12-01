@@ -187,9 +187,10 @@ export function isAdultEntry(item) {
 
 export function getMediaRoot(itemOrMeta) {
   if (!itemOrMeta) return THE_MOVIES_ROOT;
+  if (isAdultEntry(itemOrMeta)) return MEDIA_ROOT;
   if (itemOrMeta.media_type === "tv") return TV_ROOT;
   if (itemOrMeta.media_type === "audio") return RECORDS_ROOT;
-  return isAdultEntry(itemOrMeta) ? MEDIA_ROOT : THE_MOVIES_ROOT;
+  return THE_MOVIES_ROOT;
 }
 
 export async function migrateNonAdultMovies() {
@@ -1346,7 +1347,7 @@ export async function updateExistingTvSeason(oldFolderName, existing, movie, onD
   await logActivity('Updated Metadata', `${movie.title} · Season ${seasonNumber}`, imdbId || '');
 
   if (existing?.status !== 'wanted' && onDisk) {
-    await writeJellyfinTvSidecars(`${TV_ROOT}/${oldFolderName}`, {
+    await writeJellyfinTvSidecars(`${getMediaRoot(existing)}/${oldFolderName}`, {
       ...existing,
       title: movie.title,
       year,
@@ -1883,13 +1884,14 @@ export async function updateMovieTagsAndClips(folderName, tags, clips) {
   );
   if (entry && entry.status !== 'wanted') {
     const targetRoot = getMediaRoot(entry);
-    const otherRoot = targetRoot === MEDIA_ROOT ? THE_MOVIES_ROOT : MEDIA_ROOT;
+    const nonAdultRoot = entry.media_type === 'tv' ? TV_ROOT : entry.media_type === 'audio' ? RECORDS_ROOT : THE_MOVIES_ROOT;
+    const otherRoot = targetRoot === MEDIA_ROOT ? nonAdultRoot : MEDIA_ROOT;
     if ((await exists(`${otherRoot}/${folderName}`).catch(() => false)) && !(await exists(`${targetRoot}/${folderName}`).catch(() => false))) {
       await mkdir(targetRoot, { recursive: true }).catch(() => {});
       await rename(`${otherRoot}/${folderName}`, `${targetRoot}/${folderName}`).catch(() => {});
     }
     try {
-      await writeJellyfinSidecars(`${targetRoot}/${folderName}`, entry);
+      await writeEntrySidecars(entry);
     } catch (_) {}
   }
   return activityId;
@@ -2819,7 +2821,7 @@ export async function saveTvSeasonToLibrary(item, entry) {
   const safeShow = entry.title.replace(/[/\\:]/g, ' -').trim();
   const seasonYear = entry.year || (entry.air_date ? entry.air_date.slice(0, 4) : '');
   const cleanFolderName = `${seasonYear ? seasonYear + ' - ' : ''}${safeShow} - s${sPad}`;
-  const destFolder = `${TV_ROOT}/${cleanFolderName}`;
+  const destFolder = `${getMediaRoot({ ...entry, media_type: 'tv' })}/${cleanFolderName}`;
 
   await mkdir(destFolder, { recursive: true });
 
@@ -3310,7 +3312,7 @@ export async function updateSeasonEpisodes(folderName, episodes) {
   try {
     const entry = prevEntry ? { ...prevEntry, episodes_json: JSON.stringify(episodes), watch_status: rolledWatch } : null;
     if (entry && entry.status !== 'wanted') {
-      const destFolder = `${TV_ROOT}/${folderName}`;
+      const destFolder = `${getMediaRoot(entry)}/${folderName}`;
       if (await exists(destFolder)) {
         await writeJellyfinTvSidecars(destFolder, entry, episodes);
       }
@@ -3344,7 +3346,7 @@ export async function reconcileTvEpisodesOnDisk() {
     }
     if (!Array.isArray(episodes) || episodes.length === 0) continue;
 
-    const folderPath = `${TV_ROOT}/${row.folder_name}`;
+    const folderPath = `${getMediaRoot(row)}/${row.folder_name}`;
     const dirEntries = await readDir(folderPath).catch(() => null);
     const actualFilesByEp = new Map();
 
@@ -3505,7 +3507,7 @@ export async function playInVlc(folderName, specificFileName = '', mediaTypeOrIs
   const isTv = mediaTypeOrIsTv === true || mediaTypeOrIsTv === 'tv';
   try {
     let rootDir = isAudio ? RECORDS_ROOT : isTv ? TV_ROOT : THE_MOVIES_ROOT;
-    if (!isAudio && !isTv && !(await exists(`${rootDir}/${folderName}`).catch(() => false))) {
+    if (!isAudio && !(await exists(`${rootDir}/${folderName}`).catch(() => false))) {
       rootDir = MEDIA_ROOT;
     }
     const folderPath = `${rootDir}/${folderName}`;
