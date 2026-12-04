@@ -17,6 +17,7 @@
   , getUncachedPersonsList } from '$lib/guppyStore.js';
 
   export let orphans = [];
+  export let orphanRoots = {};
   export let databaseEntries = [];
   export let diskFolders = [];
   export let importQueue = [];
@@ -106,7 +107,21 @@
 
   export let activeHealthFilter = '';
   let activityEntries = [];
-  let activityLimit = 40;
+  let activityLimit = 150;
+  let activitySearchQuery = '';
+  let activityTypeFilter = 'all';
+  let activityDateFilter = '';
+  $: activityTypes = [...new Set(activityEntries.map(e => String(e.action || '').trim()).filter(Boolean))].sort();
+  $: filteredActivityEntries = activityEntries.filter(log => {
+    if (activityTypeFilter !== 'all' && String(log.action || '').trim() !== activityTypeFilter) return false;
+    if (activityDateFilter && !String(log.created_at || '').startsWith(activityDateFilter)) return false;
+    if (activitySearchQuery.trim()) {
+      const q = activitySearchQuery.trim().toLowerCase();
+      const hay = `${log.title || ''} ${log.detail || ''} ${log.action || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
   let missingSidecars = cachedMissingSidecars || [];
   let uncachedPersons = [];
   async function refreshUncachedPersons() {
@@ -229,6 +244,14 @@
 
     const byFolder = databaseEntries.find(e => String(e.folder_name || '').trim().toLowerCase() === lower);
     if (byFolder) return byFolder;
+
+    const rawKey = normalizeTitleKey(raw);
+    const byAudioArtistTitle = databaseEntries.find(e =>
+      e.media_type === 'audio' &&
+      e.director &&
+      normalizeTitleKey(`${e.director} - ${e.title}`) === rawKey
+    );
+    if (byAudioArtistTitle) return byAudioArtistTitle;
 
     const seasonMatch = raw.match(/^(.*?)(?:\s*[-–:])?\s+(?:season|s)\s*0*(\d{1,2})$/i);
     if (seasonMatch) {
@@ -1018,7 +1041,7 @@
     <div class="section-bar"><h2>Unlogged on Drive <span class="count">({orphans.length})</span></h2></div>
     {#each orphans as folder (`root:${folder}`)}
       <MovieCard
-        item={{ key: `root:${folder}`, name: folder, isDirectory: true, sourcePath: `${MEDIA_ROOT}/${folder}` }}
+        item={{ key: `root:${folder}`, name: folder, isDirectory: true, sourcePath: `${orphanRoots[folder] || MEDIA_ROOT}/${folder}`, files: inputs[`root:${folder}`]?.files || [] }}
         {databaseEntries}
         bind:data={inputs[`root:${folder}`]}
         loading={Reflect.get(loadingLookup, `root:${folder}`)}
@@ -1027,7 +1050,7 @@
         onLookupMore={(nextLimit) => onLookupMore?.(`root:${folder}`, nextLimit)}
         onWikiLookup={() => onWikiLookup(`root:${folder}`)}
         onSelect={(m) => onSelect(`root:${folder}`, m)}
-        onSave={() => onSave({ key: `root:${folder}`, name: folder, isDirectory: true, sourcePath: `${MEDIA_ROOT}/${folder}` })}
+        onSave={() => onSave({ key: `root:${folder}`, name: folder, isDirectory: true, sourcePath: `${orphanRoots[folder] || MEDIA_ROOT}/${folder}`, files: inputs[`root:${folder}`]?.files || [] })}
         error={Reflect.get(saveErrors, `root:${folder}`) || ''}
         {onPersonClick}
       />
@@ -1063,12 +1086,45 @@
 
 {#if !showBulkForm && importQueue.length === 0 && !activeHealthFilter}
 <section class="activity-log-section">
-  <div class="section-bar">
-    <h2>Recent Activity <span class="count">({activityEntries.length})</span></h2>
+  <div class="section-bar" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+    <h2>Recent Activity <span class="count">({filteredActivityEntries.length}{filteredActivityEntries.length !== activityEntries.length ? ` of ${activityEntries.length}` : ''})</span></h2>
+    <div class="controls" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+      <input
+        type="search"
+        class="search-input"
+        style="height: 28px; min-width: 170px; font-size: 0.82rem;"
+        placeholder="Search title or detail…"
+        aria-label="Search activity log by title"
+        bind:value={activitySearchQuery}
+      />
+      <select
+        aria-label="Filter by activity type"
+        bind:value={activityTypeFilter}
+        style="height: 28px; padding: 0 8px; font-size: 0.82rem; border: 1px solid #b8b4a6; background: #fff; color: #111;"
+      >
+        <option value="all">All activity types</option>
+        {#each activityTypes as actType}
+          <option value={actType}>{actType}</option>
+        {/each}
+      </select>
+      <input
+        type="date"
+        aria-label="Filter by date"
+        bind:value={activityDateFilter}
+        style="height: 28px; padding: 0 8px; font-size: 0.82rem; border: 1px solid #b8b4a6; background: #fff; color: #111;"
+      />
+      {#if activitySearchQuery || activityTypeFilter !== 'all' || activityDateFilter}
+        <button
+          type="button"
+          class="btn btn-sm"
+          on:click={() => { activitySearchQuery = ''; activityTypeFilter = 'all'; activityDateFilter = ''; }}
+        >Clear</button>
+      {/if}
+    </div>
   </div>
-  {#if activityEntries.length > 0}
+  {#if filteredActivityEntries.length > 0}
     <div class="activity-log-list">
-      {#each activityEntries as log (log.id)}
+      {#each filteredActivityEntries as log (log.id)}
         {@const matchedEntry = findLogEntry(log.title)}
         <div class="activity-log-row">
           <span class="mono activity-time">{log.created_at}</span>
@@ -1083,7 +1139,7 @@
               aria-label={getAuditDetailTooltip(matchedEntry)}
               on:click={() => onOpenMovie(matchedEntry)}
             >
-              <Icon name={matchedEntry.media_type === 'tv' ? 'tv' : (isAdultEntry(matchedEntry) ? 'adult' : 'movie')} size={13} />
+              <Icon name={matchedEntry.media_type === 'audio' ? 'disc' : matchedEntry.media_type === 'tv' ? 'tv' : (isAdultEntry(matchedEntry) ? 'adult' : 'movie')} size={13} />
             </button>
             <button
               type="button"

@@ -3,10 +3,11 @@
   import { autoGrow } from '$lib/autoGrow.js';
   import Icon from '$lib/Icon.svelte';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
-  import { getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, upsertUncatalogedTitles, getUncatalogedTitle, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
+  import { initDb, getMediaRoot, splitTagsList, fetchMovieDetails, refreshMovieDetailCache, computeAgeAtRelease, getCachedPersonsMap, ensurePersonsCached, upsertUncatalogedTitles, getUncatalogedTitle, getMovieFolderFiles, fetchMovieKeywords, computeSeasonWatchStatus, computeRecordRuntimeMinutes, fetchEnrichedRecord, getCachedRecordCoverUrl, writeJellyfinSidecars, RECORDS_ROOT, fetchTvSeasonDetails, playInVlc, resolveLocalMediaPath } from '$lib/guppyStore.js';
 
   export let movie;
   $: isAudio = movie?.media_type === 'audio';
+  $: detailRuntime = extra?.runtime || movie?.runtime || (isAudio ? computeRecordRuntimeMinutes(episodesList) : '');
   export let onDrive = true;
   export let onBack;
   export let onPersonClick;
@@ -43,6 +44,7 @@
   $: detailQualityBadge = (() => {
     const base = movie?.quality?.trim() || (onDrive && movie?.status !== 'wanted' ? '???' : '');
     if (!base) return '';
+    if (isAudio || (videoExt && base.toLowerCase().includes(videoExt.toLowerCase()))) return base;
     return videoExt ? `${base} ${videoExt}` : base;
   })();
   let suggestedTags = [];
@@ -83,17 +85,28 @@
 
   let localWatch = movie.watch_status || '';
   let lastFolder = movie.folder_name;
+  let lastDetailKey = '';
   let seasonPickerOpen = false;
   let episodesDirty = false;
   let savingEpisodes = false;
 
-
-  $: if (movie?.folder_name && movie.folder_name !== lastFolder) {
-    lastFolder = movie.folder_name;
-    localWatch = movie.watch_status || '';
-    draftTags = movie.tags || '';
-    draftClips = movie.clips || '';
+  $: currentDetailKey = `${movie?.folder_name || ''}::${movie?.mbid || ''}::${movie?.tmdb_id || movie?.id || ''}`;
+  $: if (currentDetailKey && currentDetailKey !== lastDetailKey) {
+    lastDetailKey = currentDetailKey;
+    lastFolder = movie?.folder_name || '';
+    extra = null;
+    files = [];
+    suggestedTags = [];
+    localWatch = movie?.watch_status || '';
+    draftTags = movie?.tags || '';
+    draftClips = movie?.clips || '';
     confirmDelete = false;
+    try {
+      episodesList = movie?.episodes_json ? JSON.parse(movie.episodes_json) : [];
+    } catch (_) {
+      episodesList = [];
+    }
+    if (typeof loadDetailData === 'function') loadDetailData(movie);
   }
 
   $: activeTagSet = new Set(splitTagsList(draftTags).map(s => s.toLowerCase()));
@@ -110,9 +123,8 @@
     return [...map.values()];
   })();
 
-  $: largePoster = movie.poster_url
-    ? movie.poster_url.replace('/w300/', '/w500/').replace('/w185/', '/w500/')
-    : '';
+  $: remoteLargePoster = movie.poster_url ? movie.poster_url.replace('/w300/', '/w500/').replace('/w185/', '/w500/') : '';
+  $: largePoster = (isAudio && onDrive && movie.folder_name ? getCachedRecordCoverUrl(movie) : '') || remoteLargePoster;
 
   $: rootDir = getMediaRoot(movie);
 
@@ -168,50 +180,127 @@
     await onSaveEpisodes?.(movie.folder_name, updated);
     }
 
-  onMount(async () => {
-    const baseRoot = getMediaRoot(movie);
-    const isLogged = Boolean(movie.folder_name);
+  async function loadDetailData(targetMovie = movie) {
+    if (!targetMovie) return;
+    const reqKey = `${targetMovie?.folder_name || ''}::${targetMovie?.mbid || ''}::${targetMovie?.tmdb_id || targetMovie?.id || ''}`;
+    const baseRoot = getMediaRoot(targetMovie);
+    const isLogged = Boolean(targetMovie.folder_name);
     let cachedExtra = null;
-    try { cachedExtra = movie?.detail_json ? JSON.parse(movie.detail_json) : null; } catch (_) {}
-    if (cachedExtra) {
+    try { cachedExtra = targetMovie?.detail_json ? JSON.parse(targetMovie.detail_json) : null; } catch (_) {}
+    if (cachedExtra || targetMovie.media_type === 'audio') {
       extra = cachedExtra;
       loadingExtra = false;
     }
     const [folderFiles, keywords] = await Promise.all([
-      isLogged && onDrive && movie.status !== 'wanted' ? getMovieFolderFiles(movie.folder_name, baseRoot) : Promise.resolve([]),
-      fetchMovieKeywords(movie).catch(() => [])
+      isLogged && onDrive && targetMovie.status !== 'wanted' ? getMovieFolderFiles(targetMovie.folder_name, baseRoot) : Promise.resolve([]),
+      fetchMovieKeywords(targetMovie).catch(() => [])
     ]);
+    if (currentDetailKey !== reqKey) return;
     files = folderFiles;
     suggestedTags = keywords;
-    if (!cachedExtra) {
+    const hasPersonCredits = Boolean(cachedExtra?.directorPeople?.length || cachedExtra?.fullCast?.length || cachedExtra?.creatorPeople?.length);
+    if ((!cachedExtra || !hasPersonCredits) && targetMovie.media_type !== 'audio') {
       const refreshed = await refreshMovieDetailCache(movie, { suppressLog: true }).catch(() => null);
       if (refreshed?.details) {
         extra = refreshed.details;
         movie = {
-          ...movie,
+          ...targetMovie,
           detail_json: refreshed.detail_json,
           detail_synced_at: refreshed.detail_synced_at,
-          episodes_json: refreshed.episodes_json || movie.episodes_json
+          episodes_json: refreshed.episodes_json || targetMovie.episodes_json
         };
         onDetailRefreshed?.(movie);
       }
     }
 
-    if (movie.media_type === 'tv' && episodesList.length === 0 && (movie.tmdb_id || movie.id)) {
-      const seasonData = await fetchTvSeasonDetails(movie.tmdb_id || movie.id, movie.season_number || 1).catch(() => null);
+    if (targetMovie.media_type === 'tv' && episodesList.length === 0 && (targetMovie.tmdb_id || targetMovie.id)) {
+      const seasonData = await fetchTvSeasonDetails(targetMovie.tmdb_id || targetMovie.id, targetMovie.season_number || 1).catch(() => null);
       if (seasonData?.episodes?.length > 0) {
         episodesList = seasonData.episodes;
         movie = {
           ...movie,
-          poster_url: seasonData.poster_url || movie.poster_url,
-          year: seasonData.air_date ? Number(seasonData.air_date.slice(0, 4)) : movie.year,
-          overview: seasonData.overview || movie.overview
+          poster_url: seasonData.poster_url || targetMovie.poster_url,
+          year: seasonData.air_date ? Number(seasonData.air_date.slice(0, 4)) : targetMovie.year,
+          overview: seasonData.overview || targetMovie.overview
         };
       }
     }
 
+    if (targetMovie.media_type === 'audio') {
+      const needsHydration = Boolean(targetMovie.mbid) && (
+        episodesList.length === 0 ||
+        !targetMovie.runtime ||
+        !targetMovie.countries ||
+        !targetMovie.detail_json ||
+        episodesList.every(t => !t.runtime) ||
+        !targetMovie.overview ||
+        /^Album(?:\s*·\s*Original:\s*\d{4})?$/i.test(targetMovie.overview.trim())
+      );
+      if (needsHydration) {
+        const enr = await fetchEnrichedRecord({ ...targetMovie, trackCount: episodesList.length }).catch(() => null);
+        if (currentDetailKey !== reqKey) return;
+        if (enr) {
+          const audioDriveFiles = (Array.isArray(folderFiles) ? folderFiles : []).filter(fn => /\.(flac|mp3|m4a|aac|ogg|opus|wav|aiff|alac|wma)$/i.test(fn));
+          const mergedTracks = Array.isArray(enr.episodes) && enr.episodes.length > 0
+            ? enr.episodes.map((t, idx) => {
+                const trNum = Number(t.episode_number) || (idx + 1);
+                const matchedDisk = audioDriveFiles.find(fn => {
+                  const base = fn.replace(/^.*\//, '');
+                  const m = base.match(/^(?:\d+-)?0*(\d+)[\s._-]/);
+                  return m && Number(m[1]) === trNum;
+                }) || audioDriveFiles[idx] || '';
+                return {
+                  ...t,
+                  file_name: episodesList[idx]?.file_name || t.file_name || matchedDisk,
+                  watch_status: episodesList[idx]?.watch_status || t.watch_status || '',
+                  tags: episodesList[idx]?.tags || t.tags || '',
+                  clips: episodesList[idx]?.clips || t.clips || ''
+                };
+              })
+            : episodesList;
+          const nextRuntime = enr.runtime || computeRecordRuntimeMinutes(mergedTracks) || targetMovie.runtime || '';
+          const nextOverview = enr.overview || (/^Album/i.test((targetMovie.overview || '').trim()) ? '' : targetMovie.overview) || '';
+          const nextKeywords = enr.tmdb_keywords || targetMovie.tmdb_keywords || '';
+          const nextGenres = enr.genres || targetMovie.genres || '';
+          const nextLabel = enr.countries || targetMovie.countries || '';
+          const nextDetailJson = enr.detail_json || targetMovie.detail_json || '';
+          if (nextDetailJson) {
+            try { extra = JSON.parse(nextDetailJson); } catch (_) {}
+          }
+          episodesList = mergedTracks;
+          const updatedMovie = {
+            ...targetMovie,
+            runtime: nextRuntime,
+            countries: nextLabel,
+            overview: nextOverview,
+            genres: nextGenres,
+            tmdb_keywords: nextKeywords,
+            detail_json: nextDetailJson,
+            episodes_json: JSON.stringify(mergedTracks)
+          };
+          movie = updated;
+          onDetailRefreshed?.(updated);
+          if (targetMovie.folder_name) {
+            const db = await initDb().catch(() => null);
+            if (db) {
+              await db.execute(
+                `UPDATE wishlist_videos SET runtime = ?, countries = ?, overview = ?, genres = ?, tmdb_keywords = ?, detail_json = ?, episodes_json = ? WHERE folder_name = ?`,
+                [nextRuntime, nextLabel, nextOverview, nextGenres, nextKeywords, nextDetailJson, JSON.stringify(mergedTracks), targetMovie.folder_name]
+              ).catch(() => {});
+            }
+          }
+        }
+      }
+    }
+
+    if (currentDetailKey !== reqKey) return;
     loadingExtra = false;
     if (extra) hydratePersonCache(extra, episodesList);
+  }
+
+  onMount(() => {
+    lastDetailKey = currentDetailKey;
+    loadDetailData(movie);
   });
 
   function toggleSuggestedTag(tag) {
@@ -340,11 +429,11 @@
   <div class="top-bar">
     <div style="display: flex; align-items: center; gap: 8px;">
       <button type="button" class="icon-btn" on:click={onBack} title="Back" aria-label="Back">
-        <Icon name={movie.media_type === 'tv' ? 'tv' : (activeTagSet.has('adult') ? 'adult' : 'movie')} size={15} />
+        <Icon name={movie.media_type === 'audio' ? 'disc' : movie.media_type === 'tv' ? 'tv' : (activeTagSet.has('adult') ? 'adult' : 'movie')} size={15} />
       </button>
       {#if !movie.folder_name}
         <span class="tag tag-wanted">Not in Catalog</span>
-      {:else if movie.media_type === 'tv' && ownedEpCount > 0 && (movie.status === 'wanted' || ownedEpCount < episodesList.length)}
+      {:else if (movie.media_type === 'tv' || isAudio) && ownedEpCount > 0 && (movie.status === 'wanted' || ownedEpCount < episodesList.length)}
         <span class="tag tag-wanted">Incomplete</span>
       {:else if movie.status === 'wanted'}
         <span class="tag tag-wanted">Not Available</span>
@@ -428,7 +517,8 @@
                   detail_synced_at: res.detail_synced_at,
                   episodes_json: res.episodes_json || movie.episodes_json
                 };
-                onDetailRefreshed?.(movie);
+                movie = updatedMovie;
+          onDetailRefreshed?.(updatedMovie);
                 hydratePersonCache(extra, episodesList);
                 probeStatusNote = `Updated "${movie.title}" details`;
               } else {
@@ -447,8 +537,20 @@
       {/if}
 
       {#if isAudio && movie.mbid}
-            <a class="ext-link" href={`https://musicbrainz.org{movie.mbid}`} target="_blank" rel="noreferrer">MusicBrainz ↗</a>
-          {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          on:click={() => {
+            navigator.clipboard?.writeText(`https://musicbrainz.org${movie.mbid}`).catch(() => {});
+            copiedNote = true;
+            setTimeout(() => { copiedNote = false; }, 1600);
+          }}
+          title="Copy MusicBrainz link (https://musicbrainz.org{movie.mbid})"
+          aria-label="Copy MusicBrainz link"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </button>
+      {/if}
           {#if movie.imdb_id}
         <button
           type="button"
@@ -477,7 +579,7 @@
         <button
         type="button"
         class="icon-btn"
-        on:click={() => playInVlc(movie.folder_name, '', movie.media_type === 'tv')}
+        on:click={() => playInVlc(movie.folder_name, '', movie.media_type)}
         title="Play in VLC"
         aria-label="Play in VLC"
         >
@@ -581,7 +683,7 @@
   <div class="detail-grid">
     <div class="poster-col">
       {#if largePoster}
-        <img src={largePoster} alt={movie.title} class="hero-poster" />
+        <img src={largePoster} alt={movie.title} class="hero-poster" on:error={(e) => { if (remoteLargePoster && e.currentTarget.src !== remoteLargePoster) e.currentTarget.src = remoteLargePoster; }} />
       {:else}
         <div class="hero-blank">No Poster</div>
       {/if}
@@ -649,28 +751,29 @@
         {/if}
       </div>
 
-      {#if extra?.runtime || extra?.countries || extra?.genres}
+      {#if detailRuntime || extra?.countries || (isAudio && movie.countries) || extra?.genres || (isAudio && (movie.genres || movie.tmdb_keywords))}
         <div class="spec-strip">
-          {#if extra?.runtime}<span>{extra.runtime} min</span>{/if}
-          {#if extra?.countries}<span class="spec-item">{extra.countries}</span>{/if}
-          {#if extra?.genres}<span class="spec-item">{#each extra.genres.split(',').map(s => s.trim()).filter(Boolean) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click={() => onFilterCatalog?.(`[${g.toLowerCase()}]`)}>{g}</button>{/each}</span>{/if}
+          {#if detailRuntime}<span>{detailRuntime} min</span>{/if}
+          {#if (extra?.countries || (isAudio && movie.countries))}<span class="spec-item">{#if isAudio}{#each (extra?.countries || movie.countries).split(',').map(s => s.trim()).filter(Boolean) as lbl, lIdx}{#if lIdx > 0}{', '}{/if}<button type="button" class="person-link" style="color: inherit;" on:click={() => onFilterCatalog?.(`label:"${lbl}"`)} title={`Filter records on ${lbl}`}>{lbl}</button>{/each}{:else}{extra.countries}{/if}</span>{/if}
+          {#if !isAudio && extra?.genres}<span class="spec-item">{#each extra.genres.split(',').map(s => s.trim()).filter(Boolean) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click={() => onFilterCatalog?.(`[${g.toLowerCase()}]`)}>{g}</button>{/each}</span>{/if}
+          {#if isAudio && (movie.genres || movie.tmdb_keywords)}<span class="spec-item">{#each (movie.genres || movie.tmdb_keywords).split(',').map(s => s.trim()).filter(Boolean).slice(0, 3) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click={() => onFilterCatalog?.(`[${g.toLowerCase()}]`)}>{g}</button>{/each}</span>{/if}
         </div>
       {/if}
 
       <dl class="credits-table">
         {#if extra?.directorPeople?.length > 0 || movie.director || extra?.director}
-          <dt>Director</dt>
+          <dt>{isAudio ? 'Artist' : 'Director'}</dt>
           <dd>
             {#if extra?.directorPeople?.length > 0}
               {#each extra.directorPeople as dir, i}
                 {@const age = personAge(dir.id)}
                 {#if i > 0}, {/if}
-                <button type="button" class="person-link" style="color: {genderColor(dir.gender, dir.id)};" on:click={() => onPersonClick?.(dir.name, dir.id, movie.title)}>{dir.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+                <button type="button" class="person-link" style="color: {genderColor(dir.gender, dir.id)};" on:click={() => onPersonClick?.(dir.name, dir.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{dir.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
               {/each}
             {:else}
               {#each (movie.director || extra?.director || '').split(',').map(s => s.trim()).filter(Boolean) as dir, i}
                 {#if i > 0}, {/if}
-                <button type="button" class="person-link" on:click={() => onPersonClick?.(dir, null, movie.title)}>{dir}</button>
+                <button type="button" class="person-link" on:click={() => onPersonClick?.(dir, null, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{dir}</button>
               {/each}
             {/if}
           </dd>
@@ -682,12 +785,12 @@
               {#each [...new Map(extra.writerPeople.map(w => [w.name, w])).values()] as writer, i}
                 {@const age = personAge(writer.id)}
                 {#if i > 0}, {/if}
-                <button type="button" class="person-link" style="color: {genderColor(writer.gender, writer.id)};" on:click={() => onPersonClick?.(writer.name, writer.id, movie.title)}>{writer.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+                <button type="button" class="person-link" style="color: {genderColor(writer.gender, writer.id)};" on:click={() => onPersonClick?.(writer.name, writer.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{writer.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
               {/each}
             {:else}
               {#each extra.writers.split(',').map(s => s.trim()).filter(Boolean) as writer, i}
                 {#if i > 0}, {/if}
-                <button type="button" class="person-link" on:click={() => onPersonClick?.(writer, null, movie.title)}>{writer}</button>
+                <button type="button" class="person-link" on:click={() => onPersonClick?.(writer, null, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{writer}</button>
               {/each}
             {/if}
           </dd>
@@ -699,16 +802,16 @@
               {#each extra.dpPeople as dp, i}
                 {@const age = personAge(dp.id)}
                 {#if i > 0}, {/if}
-                <button type="button" class="person-link" style="color: {genderColor(dp.gender, dp.id)};" on:click={() => onPersonClick?.(dp.name, dp.id, movie.title)}>{dp.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
+                <button type="button" class="person-link" style="color: {genderColor(dp.gender, dp.id)};" on:click={() => onPersonClick?.(dp.name, dp.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{dp.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}
               {/each}
             {:else}
-              <button type="button" class="person-link" on:click={() => onPersonClick?.(extra.cinematographer, null, movie.title)}>{extra.cinematographer}</button>
+              <button type="button" class="person-link" on:click={() => onPersonClick?.(extra.cinematographer, null, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{extra.cinematographer}</button>
             {/if}
           </dd>
         {/if}
       </dl>
 
-      {#if movie.overview || extra?.overview}
+      {#if (movie.overview || extra?.overview) && !(isAudio && /^Album(?:\s*·\s*Original:\s*\d{4})?$/i.test((movie.overview || extra?.overview || '').trim()))}
         <p class="overview">{movie.overview || extra?.overview}</p>
       {/if}
 
@@ -721,7 +824,7 @@
             {#each extra.fullCast as c}
               {@const age = personAge(c.id)}
               <div class="cast-row">
-                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(c.gender, c.id)};" on:click={() => onPersonClick?.(c.name, c.id, movie.title)}>{c.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
+                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(c.gender, c.id)};" on:click={() => onPersonClick?.(c.name, c.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{c.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
                 <span class="char">{c.character ? `as ${c.character}` : ''}</span>
               </div>
             {/each}
@@ -731,12 +834,12 @@
       {#if extra?.fullCrew?.length > 0}
         {@const crewLeftCh = Math.min(25, Math.max(10, ...extra.fullCrew.map(cr => cr.name.length + (personAge(cr.id) !== null ? 5 : 0))))}
         <div class="sub-block">
-          <h3>Crew ({extra.fullCrew.length})</h3>
+          <h3>{isAudio ? 'Credits & Players' : 'Crew'} ({extra.fullCrew.length})</h3>
           <div class="cast-grid" style="--cast-left: {crewLeftCh}ch;">
             {#each extra.fullCrew as cr}
               {@const age = personAge(cr.id)}
               <div class="cast-row">
-                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(cr.gender, cr.id)};" on:click={() => onPersonClick?.(cr.name, cr.id, movie.title)}>{cr.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
+                <span class="cast-person"><button type="button" class="person-link" style="color: {genderColor(cr.gender, cr.id)};" on:click={() => onPersonClick?.(cr.name, cr.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{cr.name}</button>{#if age !== null}{' '}<span style="color: #666;">({age})</span>{/if}</span>
                 <span class="char">{cr.job || ''}</span>
               </div>
             {/each}
@@ -748,24 +851,24 @@
           <div>
             {#each movie.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, i}
               {#if i > 0}, {/if}
-              <button type="button" class="person-link" on:click={() => onPersonClick?.(actor, null, movie.title)}>{actor}</button>
+              <button type="button" class="person-link" on:click={() => onPersonClick?.(actor, null, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{actor}</button>
             {/each}
           </div>
         </div>
-      {:else if loadingExtra}
+      {:else if loadingExtra && !isAudio}
         <p class="muted">Loading extended credits…</p>
       {/if}
 
       {#if episodesList.length > 0}
         <div class="sub-block">
           <h3>
-            Episodes ({ownedEpCount} of {episodesList.length} on Drive)
-            {#if ownedEpCount < episodesList.length}
+            {isAudio ? 'Tracklist' : 'Episodes'}{#if !(isAudio && movie.status === 'wanted')} ({ownedEpCount} of {episodesList.length} on Drive){/if}
+            {#if ownedEpCount < episodesList.length && !(isAudio && movie.status === 'wanted')}
               <span class="tag tag-wanted g-st-541143">Incomplete · Not Available</span>
             {/if}
           </h3>
           <div class="episode-list">
-            {#each episodesList as ep (ep.episode_number)}
+            {#each episodesList as ep, epIdx (`${ep.season_number || 1}-${ep.episode_number ?? ep.track_number ?? epIdx}-${epIdx}`)}
               {@const epWatch = ep.watch_status || ''}
               {@const epTags = (ep.tags || '').split(',').map(s => s.trim()).filter(Boolean)}
               {@const epClips = (ep.clips || '').split(',').map(s => s.trim()).filter(Boolean)}
@@ -773,9 +876,9 @@
               <div class="episode-row" class:ep-missing={!hasFile}>
                 <div class="episode-top">
                   <div>
-                    <span class="mono">S{String(movie.season_number || 1).padStart(2, '0')}E{String(ep.episode_number).padStart(2, '0')}</span>
+                    {#if isAudio}<span class="mono">{episodesList.some(t => Number(t.season_number) > 1) ? `${Number(ep.season_number) || 1}-` : ''}{String(ep.episode_number).padStart(2, '0')}</span>{:else}<span class="mono">S{String(movie.season_number || 1).padStart(2, '0')}E{String(ep.episode_number).padStart(2, '0')}</span>{/if}
                     <strong>{ep.name}</strong>
-                    {#if ep.air_date}<span class="muted">({ep.air_date})</span>{/if}
+                    {#if ep.air_date}<span class="muted">({ep.air_date})</span>{/if}{#if isAudio && ep.runtime}<span class="mono muted"> ({ep.runtime})</span>{/if}
                     {#if !hasFile}
                       <span class="tag tag-wanted g-st-e3ec32">Not Available</span>
                     {/if}
@@ -785,7 +888,8 @@
                     {#if hasFile}
                       {@const epExt = ep.file_name.includes('.') ? ep.file_name.split('.').pop().toUpperCase() : ''}
                       {@const epQualBase = ep.quality?.trim() || movie.quality?.trim() || '???'}
-                      <span class="tag" title={ep.file_name}>{epExt ? `${epQualBase} ${epExt}` : epQualBase}</span>
+                      {@const dupEpExt = epExt && epQualBase.toLowerCase().includes(epExt.toLowerCase())}
+                      <span class="tag" title={ep.file_name}>{epExt && !dupEpExt ? `${epQualBase} ${epExt}` : epQualBase}</span>
                     {/if}
                     <button
                       type="button"
@@ -860,7 +964,7 @@
                     <span style="color: #777;">Guests:</span>
                     {#each ep.guest_stars as gs, gIdx}
                       {#if gIdx > 0}, {/if}
-                      {@const gAge = personAge(gs.id, ep.air_date)}<button type="button" class="person-link" style="color: {genderColor(gs.gender, gs.id)};" on:click|stopPropagation={() => onPersonClick?.(gs.name, gs.id, movie.title)}>{gs.name}</button>{#if gAge !== null}{' '}<span style="color: #666;">({gAge})</span>{/if}{#if gs.character}{' '}<span style="color: #666; font-size: inherit;">({gs.character})</span>{/if}
+                      {@const gAge = personAge(gs.id, ep.air_date)}<button type="button" class="person-link" style="color: {genderColor(gs.gender, gs.id)};" on:click|stopPropagation={() => onPersonClick?.(gs.name, gs.id, { title: movie.title, ttId: movie.imdb_id, tmdbId: movie.tmdb_id || movie.id, mediaType: movie.media_type || 'movie' })}>{gs.name}</button>{#if gAge !== null}{' '}<span style="color: #666;">({gAge})</span>{/if}{#if gs.character}{' '}<span style="color: #666; font-size: inherit;">({gs.character})</span>{/if}
                     {/each}
                   </div>
                 {/if}

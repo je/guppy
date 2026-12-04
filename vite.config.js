@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 import process from "node:process";
+import { GUPPY_CONFIG } from "./src/lib/guppyConfig.js";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
@@ -13,9 +14,9 @@ export default defineConfig(() => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
-    port: 1420,
+    port: GUPPY_CONFIG.webPort,
     strictPort: true,
-    host: host || "127.0.0.1",
+    host: host || true,
     hmr: host
       ? {
           protocol: "ws",

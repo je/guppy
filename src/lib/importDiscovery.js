@@ -101,6 +101,9 @@ export async function discoverImportFolder(selected, existingInputs, {
           ? {
               title: subParsedAudio.title,
               year: subParsedAudio.year,
+              edition_year: subParsedAudio.edition_year || '',
+              edition: subParsedAudio.edition || '',
+              trackCount: subParsedAudio.trackCount || subAudioFiles.length || 0,
               director: subParsedAudio.director || '',
               quality: subParsedAudio.quality || '',
               mbid: subParsedAudio.mbid || '',

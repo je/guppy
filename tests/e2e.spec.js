@@ -89,6 +89,7 @@ function setupMockBackend(page) {
     );
     await page.route('**/api/**', async route => {
       const url = route.request().url();
+    if (url.includes('musicbrainz')) console.log('MB_URL:', url);
       if (url.includes('/sql/select')) {
         const body = JSON.parse(route.request().postData() || '{}');
         const sql = String(body.sql || '');
@@ -211,7 +212,7 @@ test('Catalog filters, tabs, layout modes, sort dropdown, watch status, and tag 
   await page.locator('a[href="#listed"]').click();
 
   // Filter: combined title + year range + multi-tag AND
-  const filterInput = page.getByPlaceholder('Filter title, director, cast, tags, clips…');
+  const filterInput = page.getByPlaceholder('Filter title, director/artist, cast, tags, clips…');
   await filterInput.fill('star (1970-1980) [outer space, gorilla suit]');
   await expect(page.getByText('Star Crash')).toBeVisible();
   await expect(page.getByText('Miroir')).toHaveCount(0);
@@ -368,7 +369,7 @@ test('Audit / Import view renders Add Titles, Rescan Library, Catalog Health, an
   await expect(page.getByRole('heading', { name: /^Directors$/i })).toBeVisible();
   await expect(page.getByRole('heading', { name: /^Years/i })).toBeVisible();
   await page.getByRole('button', { name: /1947/ }).click();
-  await expect(page.getByPlaceholder('Filter title, director, cast, tags, clips…')).toHaveValue('(1947)');
+  await expect(page.getByPlaceholder('Filter title, director/artist, cast, tags, clips…')).toHaveValue('(1947)');
   await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
 
   await page.getByRole('button', { name: 'Add Titles' }).click();
@@ -668,7 +669,8 @@ test('Connection refresh disables and animates the refresh control while checkin
   await page.goto('/');
   const listedBtn = page.locator('.status-filter-link').first();
   if (await listedBtn.isVisible().catch(() => false)) await listedBtn.click();
-  await expect(page.getByText(/Connected to/)).toBeVisible();
+  await expect(page.getByText('Remote', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'http://192.168.50' })).toBeVisible();
   await page.getByRole('button', { name: 'Recheck' }).click();
   const refreshing = page.getByRole('button', { name: 'Refreshing connection' });
   await expect(refreshing).toBeDisabled();
@@ -810,4 +812,436 @@ test('MovieDetailView renders tagline above title, full crew, ages, and PersonVi
   await page.getByRole('button', { name: 'Dick Miller' }).first().click();
   await expect(page.getByText('Born 1928-12-25 in New York City, New York, USA · Died 2019-01-30')).toBeVisible();
   await expect(page.getByText('Matches:')).toHaveCount(0);
+});
+
+test('Host drive status resolves without hanging and PersonView separates Records with band roles from Film Credits', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) return okJson(route, { results: [{ id: 10592, name: 'Paul McCartney', known_for_department: 'Sound', known_for: [{ title: "A Hard Day's Night" }] }] });
+    if (url.includes('/3/person/10592/combined_credits')) return okJson(route, { cast: [{ id: 704, media_type: 'movie', title: "A Hard Day's Night", release_date: '1964-07-06', character: 'Paul' }], crew: [] });
+    if (url.includes('/3/person/10592')) return okJson(route, { id: 10592, name: 'Paul McCartney', gender: 2, birthday: '1942-06-18', deathday: '', place_of_birth: 'Liverpool, England, UK' });
+    if (url.includes('/artist/ba550d0a-3ac5-4aca-81de-82527e96573c')) return okJson(route, { id: 'ba550d0a-3ac5-4aca-81de-82527e96573c', name: 'Paul McCartney', relations: [{ type: 'member of band', direction: 'forward', attributes: ['bass guitar', 'vocals'], artist: { id: 'b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d', name: 'The Beatles' } }] });
+    if (url.includes('musicbrainz') && url.includes('/artist')) return okJson(route, { artists: [{ id: 'ba550d0a-3ac5-4aca-81de-82527e96573c', name: 'Paul McCartney', score: 100 }] });
+    if (url.includes('musicbrainz') && url.includes('/release-group')) {
+      const isBeatles = url.includes('b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d');
+      return okJson(route, { 'release-groups': isBeatles ? [{ id: 'rg-abbey', title: 'Abbey Road', 'first-release-date': '1969-09-26', 'primary-type': 'Album', 'artist-credit': [{ name: 'The Beatles' }] }] : [{ id: 'rg-ram', title: 'Ram', 'first-release-date': '1971-05-17', 'primary-type': 'Album', 'artist-credit': [{ name: 'Paul McCartney' }] }] });
+    }
+    if (url.includes('musicbrainz') && url.includes('/recording')) return okJson(route, { recordings: [] });
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  await expect(page.locator('.conn-bar')).toContainText('Local');
+  await expect(page.locator('.conn-bar')).not.toContainText('Checking…');
+
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Paul McCartney');
+  await searchBox.press('Enter');
+  await page.getByRole('button', { name: 'Paul McCartney', exact: true }).first().click();
+
+  await expect(page.getByRole('heading', { name: /1 Film Credits/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /2 Records/i })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByText('Abbey Road')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'The Beatles' })).toBeVisible();
+  await expect(page.getByText('bass guitar, vocals')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test('PersonView renders discography when TMDB has no person match and adds Wanted record on dot click', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors, getExecuteCalls } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) return okJson(route, { results: [] });
+    if (url.includes('/3/search/multi')) return okJson(route, { results: [] });
+    if (url.includes('/artist/ck-mbid')) return okJson(route, { id: 'ck-mbid', name: 'Carol Kaye', relations: [] });
+    if (url.includes('musicbrainz') && url.includes('/artist')) return okJson(route, { artists: [{ id: 'ck-mbid', name: 'Carol Kaye', score: 100 }] });
+    if (url.includes('musicbrainz') && url.includes('/release-group')) return okJson(route, { 'release-groups': [] });
+    if (url.includes('musicbrainz') && url.includes('/recording')) {
+      return okJson(route, {
+        recordings: [{
+          id: 'rec-pet',
+          title: "Wouldn't It Be Nice",
+          relations: [{ type: 'instrument', attributes: ['bass guitar'], artist: { id: 'ck-mbid', name: 'Carol Kaye' } }],
+          'release-groups': [{ id: 'rg-pet-sounds', title: 'Pet Sounds', 'first-release-date': '1966-05-16', 'primary-type': 'Album', 'artist-credit': [{ name: 'The Beach Boys' }] }]
+        }]
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Carol Kaye');
+  await searchBox.press('Enter');
+  await page.getByRole('button', { name: /Browse Credits & Discography for “Carol Kaye”/i }).click();
+
+  await expect(page.getByRole('heading', { name: /1 Session Appearance/i })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByText('Pet Sounds')).toBeVisible();
+  await expect(page.getByText('bass guitar')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Liked' }).first().click();
+  await expect.poll(() => getExecuteCalls().some(c => c.sql.includes('INSERT OR REPLACE INTO wishlist_videos') && c.params.includes('Pet Sounds'))).toBe(true);
+  expect(pageErrors).toEqual([]);
+});
+
+test('Clicking another person from inside PersonView loads the new person instead of reusing the previous person', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) {
+      const isRaquel = url.includes('Raquel');
+      return okJson(route, {
+        results: isRaquel
+          ? [{ id: 17191, name: 'Raquel Welch', known_for_department: 'Acting', known_for: [{ title: 'One Million Years B.C.' }] }]
+          : [{ id: 15149, name: 'Richard Benjamin', known_for_department: 'Directing', known_for: [{ title: 'My Favorite Year' }] }]
+      });
+    }
+    if (url.includes('/3/movie/18442')) return okJson(route, { id: 18442, title: 'My Favorite Year', credits: { cast: [{ id: 17191, name: 'Raquel Welch' }], crew: [] } });
+    if (url.includes('/3/person/15149/combined_credits')) {
+      return okJson(route, {
+        cast: [],
+        crew: [{ id: 18442, media_type: 'movie', title: 'My Favorite Year', release_date: '1982-10-01', job: 'Director', department: 'Directing', cast: [{ id: 17191, name: 'Raquel Welch' }] }]
+      });
+    }
+    if (url.includes('/3/person/15149')) {
+      return okJson(route, { id: 15149, name: 'Richard Benjamin', gender: 2, birthday: '1938-05-22', deathday: '', place_of_birth: 'New York City, New York, USA' });
+    }
+    if (url.includes('/3/person/17191/combined_credits')) {
+      return okJson(route, {
+        cast: [{ id: 11525, media_type: 'movie', title: 'One Million Years B.C.', release_date: '1966-12-30', character: 'Loana' }],
+        crew: []
+      });
+    }
+    if (url.includes('/3/person/17191')) {
+      return okJson(route, { id: 17191, name: 'Raquel Welch', gender: 1, birthday: '1940-09-05', deathday: '2023-02-15', place_of_birth: 'Chicago, Illinois, USA' });
+    }
+    if (url.includes('musicbrainz')) return okJson(route, { artists: [], 'release-groups': [], recordings: [] });
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Richard Benjamin');
+  await searchBox.press('Enter');
+  await page.getByRole('button', { name: 'Richard Benjamin', exact: true }).first().click();
+
+  await expect(page.getByRole('heading', { name: /1 Directed by Richard Benjamin/i })).toBeVisible();
+  await page.getByRole('button', { name: 'Raquel Welch' }).first().click();
+
+  await expect(page.getByRole('heading', { name: 'Raquel Welch' })).toBeVisible();
+  await expect(page.getByText('Born 1940-09-05 in Chicago, Illinois, USA · Died 2023-02-15')).toBeVisible();
+  await expect(page.getByRole('heading', { name: /1 Film Credits/i })).toBeVisible();
+  await expect(page.getByText('One Million Years B.C.')).toBeVisible();
+  await expect(page.getByText('My Favorite Year')).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
+
+test('PersonView separates main Records, Compilations, and Session Appearances into distinct sections', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) return okJson(route, { results: [{ id: 1210, name: 'Sting', known_for_department: 'Acting', known_for: [{ title: 'Dune' }] }] });
+    if (url.includes('/3/person/1210/combined_credits')) return okJson(route, { cast: [{ id: 841, media_type: 'movie', title: 'Dune', release_date: '1984-12-14', character: 'Feyd-Rautha' }], crew: [] });
+    if (url.includes('/3/person/1210')) return okJson(route, { id: 1210, name: 'Sting', gender: 2, birthday: '1951-10-02', deathday: '', place_of_birth: 'Wallsend, England, UK' });
+    if (url.includes('/artist/sting-mbid')) return okJson(route, { id: 'sting-mbid', name: 'Sting', relations: [{ type: 'member of band', direction: 'forward', attributes: ['bass guitar', 'vocals'], artist: { id: 'police-mbid', name: 'The Police' } }] });
+    if (url.includes('musicbrainz') && url.includes('/artist')) return okJson(route, { artists: [{ id: 'sting-mbid', name: 'Sting', score: 100 }] });
+    if (url.includes('musicbrainz') && url.includes('/release-group')) {
+      const isPolice = url.includes('police-mbid');
+      return okJson(route, {
+        'release-groups': isPolice
+          ? [{ id: 'rg-synch', title: 'Synchronicity', 'first-release-date': '1983-06-17', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'The Police' }] }]
+          : [
+              { id: 'rg-ten', title: "Ten Summoner's Tales", 'first-release-date': '1993-03-09', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'Sting' }] },
+              { id: 'rg-comp', title: 'Fields of Gold', 'first-release-date': '1994-11-08', 'primary-type': 'Album', 'secondary-types': ['Compilation'], 'artist-credit': [{ name: 'Sting' }] }
+            ]
+      });
+    }
+    if (url.includes('musicbrainz') && url.includes('/recording')) {
+      return okJson(route, {
+        recordings: [{
+          id: 'rec-bia',
+          title: 'Money for Nothing',
+          relations: [{ type: 'vocal', attributes: ['backing vocals'], artist: { id: 'sting-mbid', name: 'Sting' } }],
+          'release-groups': [{ id: 'rg-bia', title: 'Brothers in Arms', 'first-release-date': '1985-05-13', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'Dire Straits' }] }]
+        }]
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Sting');
+  await searchBox.press('Enter');
+  await page.getByRole('button', { name: 'Sting', exact: true }).first().click();
+
+  await expect(page.getByRole('heading', { name: /2 Records/i })).toBeVisible({ timeout: 15000 });
+  await expect(page.getByRole('heading', { name: /1 Compilation/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /1 Session Appearance/i })).toBeVisible();
+  await expect(page.getByText('Synchronicity')).toBeVisible();
+  await expect(page.getByText('Fields of Gold')).toBeVisible();
+  await expect(page.getByText('Brothers in Arms')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test('Universal search separates and orders results cleanly by Cast and Crew, Movies, TV Shows, and Records', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) {
+      return okJson(route, { results: [{ id: 138, name: 'Quentin Tarantino', known_for_department: 'Directing', popularity: 30, known_for: [{ title: 'Pulp Fiction' }] }] });
+    }
+    if (url.includes('/3/search/movie')) {
+      return okJson(route, { results: [
+        { id: 680, title: 'Pulp Fiction', release_date: '1994-09-10', popularity: 55, overview: 'Hitmen in LA.' },
+        { id: 500, title: 'Reservoir Dogs', release_date: '1992-09-02', popularity: 40, overview: 'Heist gone wrong.' }
+      ] });
+    }
+    if (url.includes('/3/search/tv')) {
+      return okJson(route, { results: [{ id: 1412, name: 'CSI: Crime Scene Investigation', first_air_date: '2000-10-06', popularity: 35, overview: 'Las Vegas forensics.' }] });
+    }
+    if (url.includes('/3/movie/680') || url.includes('/3/movie/500') || url.includes('/3/tv/1412')) {
+      return okJson(route, { credits: { cast: [], crew: [] }, external_ids: {} });
+    }
+    if (url.includes('musicbrainz') && url.includes('/release-group')) {
+      return okJson(route, { 'release-groups': [{ id: 'rg-pf-ost', title: 'Pulp Fiction (Music From the Motion Picture)', 'first-release-date': '1994-09-27', 'primary-type': 'Album', 'artist-credit': [{ name: 'Various Artists' }] }] });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Pulp Fiction');
+  await searchBox.press('Enter');
+
+  const peopleH = page.getByRole('heading', { name: /1 Cast and Crew/i });
+  const moviesH = page.getByRole('heading', { name: /2 Movies/i });
+  const tvH = page.getByRole('heading', { name: /1 TV Show/i });
+  const recordsH = page.getByRole('heading', { name: /1 Record/i });
+
+  await expect(peopleH).toBeVisible({ timeout: 10000 });
+  await expect(moviesH).toBeVisible();
+  await expect(tvH).toBeVisible();
+  await expect(recordsH).toBeVisible();
+
+  const yPeople = (await peopleH.boundingBox()).y;
+  const yMovies = (await moviesH.boundingBox()).y;
+  const yTv = (await tvH.boundingBox()).y;
+  const yRecords = (await recordsH.boundingBox()).y;
+  expect(yPeople).toBeLessThan(yMovies);
+  expect(yMovies).toBeLessThan(yTv);
+  expect(yTv).toBeLessThan(yRecords);
+  expect(pageErrors).toEqual([]);
+});
+
+test('Help view opens from header and displays keyboard shortcuts and setup guide', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Switch to Audit and Import' }).click();
+  await page.getByRole('button', { name: 'Help' }).click();
+  await expect(page.getByRole('heading', { name: /Help|Guide|Shortcuts|Search/i }).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Return to Catalog' }).click();
+  await expect(page.getByText('Star Crash')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test('Record detail view renders tracklist, label, and runtime cleanly', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, getRows, pageErrors } = setupMockBackend(page);
+  await install();
+
+  getRows().push({
+    id: 99,
+    folder_name: '1959 - Miles Davis - Kind of Blue [FLAC] [mbid-rg-kob]',
+    title: 'Kind of Blue',
+    year: '1959',
+    director: 'Miles Davis',
+    cast_list: 'John Coltrane, Bill Evans, Cannonball Adderley',
+    genres: 'Modal Jazz, Jazz',
+    countries: 'Columbia',
+    quality: 'FLAC',
+    media_type: 'audio',
+    mbid: 'rg-kob',
+    status: 'owned',
+    watch_status: 'liked',
+    overview: '1. So What (9:22)\n2. Freddie Freeloader (9:49)',
+    episodes_json: JSON.stringify([
+      { track_number: 1, name: 'So What', duration_ms: 562000, file_name: '01 - So What.flac' },
+      { track_number: 2, name: 'Freddie Freeloader', duration_ms: 589000, file_name: '02 - Freddie Freeloader.flac' }
+    ])
+  });
+
+  await page.goto('/');
+  await page.locator('a[href="#listed"]').click();
+  await page.getByRole('button', { name: 'Kind of Blue' }).first().click();
+
+  await expect(page.getByText('Kind of Blue').first()).toBeVisible();
+  await expect(page.getByText('So What').first()).toBeVisible();
+  await expect(page.getByText('Freddie Freeloader').first()).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test('Catalog entry lookup editor opens inline title/year fields cleanly', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  await page.goto('/');
+  await page.locator('a[href="#listed"]').click();
+  const card = page.locator('article', { hasText: 'Star Crash' }).first();
+  await card.getByRole('button', { name: 'Lookup' }).click();
+  const titleInput = card.getByPlaceholder(/Title/i).first();
+  await expect(titleInput).toBeVisible();
+  await titleInput.fill('Starcrash');
+  await expect(titleInput).toHaveValue('Starcrash');
+  expect(pageErrors).toEqual([]);
+});
+
+test('PersonView lists exact guest episodes below season pills for TV shows', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors } = setupMockBackend(page);
+  await install();
+
+  const okJson = (route, data) => route.fulfill({
+    status: 200,
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify(data)
+  });
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (url.includes('/health')) return okJson(route, { ok: true });
+    if (url.includes('/3/search/person')) {
+      return okJson(route, { results: [{ id: 88101, name: 'Tina Louise', known_for_department: 'Acting', popularity: 12 }] });
+    }
+    if (url.includes('/3/person/88101/combined_credits')) {
+      return okJson(route, {
+        cast: [{ id: 1900, media_type: 'tv', name: 'Knight Rider', first_air_date: '1982-09-26', character: 'Anne Tyler', episode_count: 1 }],
+        crew: []
+      });
+    }
+    if (url.includes('/3/tv/1900/season/1')) {
+      return okJson(route, {
+        season_number: 1,
+        episodes: [{
+          episode_number: 17,
+          name: 'Chariot of Gold',
+          air_date: '1983-02-11',
+          guest_stars: [{ id: 88101, name: 'Tina Louise', character: 'Anne Tyler' }]
+        }]
+      });
+    }
+    if (url.includes('/3/tv/1900/season/2')) {
+      return okJson(route, { season_number: 2, episodes: [] });
+    }
+    if (url.includes('/3/tv/1900')) {
+      return okJson(route, { id: 1900, name: 'Knight Rider', seasons: [{ season_number: 1 }, { season_number: 2 }] });
+    }
+    if (url.includes('/3/person/88101')) {
+      return okJson(route, { id: 88101, name: 'Tina Louise', gender: 1, birthday: '1934-02-11' });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/');
+  const searchBox = page.getByLabel('Universal search');
+  await searchBox.fill('Tina Louise');
+  await searchBox.press('Enter');
+  await page.getByRole('button', { name: 'Tina Louise', exact: true }).first().click();
+
+  await expect(page.getByRole('button', { name: 'S01', exact: true })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByRole('button', { name: 'S02' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'S01E17' })).toBeVisible();
+  await expect(page.getByText('Chariot of Gold')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+
+test('Card status overlay displays From -> To status and Activity Log filters by title, type, and date', async ({ page }) => {
+  await page.addInitScript(() => { window.__GUPPY_FORCE_HOST__ = true; });
+  const { install, pageErrors, getRows } = setupMockBackend(page);
+  await install();
+  await page.goto('/');
+  await page.locator('a[href="#listed"]').click();
+
+  const starCard = page.locator("article", { hasText: "Star Crash" });
+  await starCard.getByRole("button", { name: "Mark Seen and Liked" }).click();
+
+  await expect(starCard).toHaveClass(/has-card-overlay/);
+  await expect(starCard.locator(".card-status-overlay")).toContainText("Star Crash");
+  await expect(starCard.locator(".card-status-overlay")).toContainText("Unseen");
+  await expect(starCard.locator(".card-status-overlay")).toContainText("Seen & Liked");
+  await expect(page.locator(".undo-status-banner")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Switch to Audit and Import" }).click();
+  await expect(page.getByLabel("Search activity log by title")).toBeVisible();
+  await expect(page.getByLabel("Filter by activity type")).toBeVisible();
+  await expect(page.getByLabel("Filter by date")).toBeVisible();
+
+  await page.getByLabel("Search activity log by title").fill("Star Crash");
+  await expect(page.locator(".activity-log-row").filter({ hasText: "Star Crash" })).toBeVisible();
+  await page.getByLabel("Search activity log by title").fill("zzzz-nonexistent-title");
+  await expect(page.locator(".activity-log-row")).toHaveCount(0);
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(page.locator(".activity-log-row").filter({ hasText: "Star Crash" })).toBeVisible();
 });

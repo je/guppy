@@ -1016,3 +1016,623 @@ test('adult-tagged TV seasons resolve to MEDIA_ROOT (/art-films) instead of TV_R
   assert.equal(store.getMediaRoot({ media_type: 'tv', tags: 'erotica, adult' }), store.MEDIA_ROOT);
   assert.equal(store.getMediaRoot({ media_type: 'tv', tags: 'sitcom' }), store.TV_ROOT);
 });
+
+test('parseAudioFolderName parses remaster/edition years separately from album title', () => {
+  const remaster = store.parseAudioFolderName(
+    'Swordfishtrombones (2023 Remaster) Mp3 320kbps (2023) [Tom Waits]',
+    ['01 - Underground.mp3', '02 - Shore Leave.mp3']
+  );
+  assert.equal(remaster.title, 'Swordfishtrombones');
+  assert.equal(remaster.director, 'Tom Waits');
+  assert.equal(remaster.edition_year, '2023');
+  assert.match(remaster.edition, /2023 Remaster/i);
+  assert.match(remaster.quality, /320/i);
+  assert.equal(remaster.trackCount, 2);
+
+  const deluxe = store.parseAudioFolderName(
+    '(2022) Black Country, New Road - Ants from Up There [Deluxe Edition] [FLAC]',
+    ['01 - Intro.flac']
+  );
+  assert.equal(deluxe.year, '2022');
+  assert.equal(deluxe.director, 'Black Country, New Road');
+  assert.equal(deluxe.title, 'Ants from Up There');
+  assert.equal(deluxe.edition, 'Deluxe Edition');
+  assert.equal(deluxe.quality, 'FLAC');
+});
+
+test('buildTrackFileName formats tracks cleanly as 01 - Track Title.ext', () => {
+  assert.equal(
+    store.buildTrackFileName({ trackNumber: 1, title: 'Underground', ext: '.mp3' }),
+    '01 - Underground.mp3'
+  );
+  assert.equal(
+    store.buildTrackFileName({ discNumber: 2, multiDisc: true, trackNumber: 3, title: 'Track Three', ext: '.flac' }),
+    '2-03 - Track Three.flac'
+  );
+});
+
+test('fixMojibake and buildTrackFileName repair UTF-8 apostrophe mojibake', () => {
+  assert.equal(store.fixMojibake("Mark\u00C2\u2019's Theme"), 'Mark\u2019s Theme');
+  assert.equal(
+    store.buildTrackFileName({ trackNumber: 7, title: "Mark\u00C2\u2019's Theme", ext: '.flac' }),
+    '07 - Mark\u2019s Theme.flac'
+  );
+});
+
+test('buildLocalPersonFilmography separates audio records from film and TV credits', async () => {
+  const entries = [
+    { id: 1, folder_name: 'A Hard Days Night (1964)', title: "A Hard Day's Night", year: 1964, media_type: 'movie', cast_list: 'Paul McCartney, John Lennon' },
+    { id: 2, folder_name: '1969 - The Beatles - Abbey Road', title: 'Abbey Road', year: 1969, media_type: 'audio', director: 'The Beatles', cast_list: 'Paul McCartney' }
+  ];
+  const res = await store.buildLocalPersonFilmography('Paul McCartney', null, entries);
+  assert.equal(res.acted.length, 1);
+  assert.equal(res.acted[0].title, "A Hard Day's Night");
+  assert.equal(res.records.length, 1);
+  assert.equal(res.records[0].title, 'Abbey Road');
+});
+
+test('fetchArtistDiscography merges solo albums, band memberships, and instrument roles', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ws/2/artist/ba550d0a')) {
+      return new Response(JSON.stringify({
+        id: 'ba550d0a',
+        name: 'Paul McCartney',
+        relations: [{
+          type: 'member of band',
+          direction: 'forward',
+          attributes: ['bass guitar', 'vocals'],
+          artist: { id: 'b10bbbfc', name: 'The Beatles' }
+        }]
+      }), { status: 200 });
+    }
+    if (u.includes('/ws/2/artist')) {
+      return new Response(JSON.stringify({ artists: [{ id: 'ba550d0a', name: 'Paul McCartney', score: 100 }] }), { status: 200 });
+    }
+    if (u.includes('artist=b10bbbfc')) {
+      return new Response(JSON.stringify({
+        'release-groups': [{ id: 'rg-abbey', title: 'Abbey Road', 'first-release-date': '1969-09-26', 'primary-type': 'Album', 'artist-credit': [{ name: 'The Beatles' }] }]
+      }), { status: 200 });
+    }
+    if (u.includes('artist=ba550d0a')) {
+      return new Response(JSON.stringify({
+        'release-groups': [{ id: 'rg-ram', title: 'Ram', 'first-release-date': '1971-05-17', 'primary-type': 'Album', 'artist-credit': [{ name: 'Paul McCartney' }] }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ recordings: [] }), { status: 200 });
+  };
+  try {
+    const discog = await store.fetchArtistDiscography('Paul McCartney', 50);
+    assert.equal(discog.length, 2);
+    const abbey = discog.find(r => r.title === 'Abbey Road');
+    assert.equal(abbey.director, 'The Beatles');
+    assert.equal(abbey.role, 'bass guitar, vocals');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('getConnectionStatus aborts stalled health probes cleanly without hanging', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { location: { protocol: 'http:', hostname: 'localhost' }, fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = (_url, opts = {}) => new Promise((_resolve, reject) => {
+    if (opts.signal) opts.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  });
+  try {
+    const t0 = Date.now();
+    const status = await store.getConnectionStatus();
+    assert.ok(Date.now() - t0 < 3000, 'Expected stalled health probe to abort within timeout');
+    assert.equal(status.serverOk, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchArtistDiscography resolves session-player recording roles and serves repeat queries from cache', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  let fetchCount = 0;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    fetchCount++;
+    const u = String(url);
+    if (u.includes('/ws/2/artist/ck-id')) {
+      return new Response(JSON.stringify({ id: 'ck-id', name: 'Carol Kaye', relations: [] }), { status: 200 });
+    }
+    if (u.includes('/ws/2/artist')) {
+      return new Response(JSON.stringify({ artists: [{ id: 'ck-id', name: 'Carol Kaye', score: 100 }] }), { status: 200 });
+    }
+    if (u.includes('/ws/2/release-group')) {
+      return new Response(JSON.stringify({ 'release-groups': [] }), { status: 200 });
+    }
+    if (u.includes('/ws/2/recording')) {
+      return new Response(JSON.stringify({
+        recordings: [{
+          id: 'rec-gv',
+          title: 'Good Vibrations',
+          relations: [{ type: 'instrument', attributes: ['bass guitar'], artist: { id: 'ck-id', name: 'Carol Kaye' } }],
+          'release-groups': [{ id: 'rg-smiley', title: 'Smiley Smile', 'first-release-date': '1967-09-18', 'primary-type': 'Album', 'artist-credit': [{ name: 'The Beach Boys' }] }]
+        }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const first = await store.fetchArtistDiscography('Carol Kaye', 50);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].title, 'Smiley Smile');
+    assert.equal(first[0].director, 'The Beach Boys');
+    assert.equal(first[0].role, 'bass guitar');
+
+    const countAfterFirst = fetchCount;
+    const second = await store.fetchArtistDiscography('Carol Kaye', 50);
+    assert.equal(second.length, 1);
+    assert.equal(fetchCount, countAfterFirst, 'Expected second lookup to hit in-memory cache');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchArtistDiscography falls back to release-group search when artist search has no match', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ws/2/artist')) {
+      return new Response(JSON.stringify({ artists: [] }), { status: 200 });
+    }
+    if (u.includes('/ws/2/release-group')) {
+      return new Response(JSON.stringify({
+        'release-groups': [{ id: 'rg-fb', title: 'Studio Session Vol. 1', 'first-release-date': '1972-04-01', 'primary-type': 'Album', 'artist-credit': [{ name: 'Tommy Tedesco' }] }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const res = await store.fetchArtistDiscography('Tommy Tedesco', 50);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].title, 'Studio Session Vol. 1');
+    assert.equal(res[0].year, '1972');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('getConnectionStatus reports host serverOk when loopback health responds', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { __GUPPY_FORCE_HOST__: true,
+    fetch: async () => new Response('{}', { status: 200 }), location: { protocol: 'http:', hostname: 'localhost' }, fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('127.0.0.1') && String(url).includes('/health')) {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  try {
+    const status = await store.getConnectionStatus();
+    assert.equal(status.mode, 'host');
+    assert.equal(status.serverOk, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchArtistDiscography categorizes main, compilation, and session releases separately', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ws/2/artist/sting-id')) {
+      return new Response(JSON.stringify({
+        id: 'sting-id',
+        name: 'Sting',
+        relations: [{ type: 'member of band', direction: 'forward', attributes: ['bass guitar', 'vocals'], artist: { id: 'police-id', name: 'The Police' } }]
+      }), { status: 200 });
+    }
+    if (u.includes('/ws/2/artist')) {
+      return new Response(JSON.stringify({ artists: [{ id: 'sting-id', name: 'Sting', score: 100 }] }), { status: 200 });
+    }
+    if (u.includes('artist=sting-id') && u.includes('/release-group')) {
+      return new Response(JSON.stringify({
+        'release-groups': [
+          { id: 'rg-ten', title: "Ten Summoner's Tales", 'first-release-date': '1993-03-09', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'Sting' }] },
+          { id: 'rg-fields', title: 'Fields of Gold: The Best of Sting', 'first-release-date': '1994-11-08', 'primary-type': 'Album', 'secondary-types': ['Compilation'], 'artist-credit': [{ name: 'Sting' }] }
+        ]
+      }), { status: 200 });
+    }
+    if (u.includes('artist=police-id') && u.includes('/release-group')) {
+      return new Response(JSON.stringify({
+        'release-groups': [
+          { id: 'rg-synch', title: 'Synchronicity', 'first-release-date': '1983-06-17', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'The Police' }] }
+        ]
+      }), { status: 200 });
+    }
+    if (u.includes('/ws/2/recording')) {
+      return new Response(JSON.stringify({
+        recordings: [{
+          id: 'rec-money',
+          title: 'Money for Nothing',
+          relations: [{ type: 'vocal', attributes: ['backing vocals'], artist: { id: 'sting-id', name: 'Sting' } }],
+          'release-groups': [{ id: 'rg-bia', title: 'Brothers in Arms', 'first-release-date': '1985-05-13', 'primary-type': 'Album', 'secondary-types': [], 'artist-credit': [{ name: 'Dire Straits' }] }]
+        }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const discog = await store.fetchArtistDiscography('Sting', 50);
+    assert.deepEqual(discog.filter(r => r.record_category === 'main').map(r => r.title).sort(), ['Synchronicity', "Ten Summoner's Tales"]);
+    assert.deepEqual(discog.filter(r => r.record_category === 'compilation').map(r => r.title), ['Fields of Gold: The Best of Sting']);
+    assert.deepEqual(discog.filter(r => r.record_category === 'session').map(r => r.title), ['Brothers in Arms']);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('vite.config.js exposes port 1420 to the LAN when TAURI_DEV_HOST is unset', () => {
+  const cfg = fs.readFileSync('vite.config.js', 'utf8');
+  assert.ok(cfg.includes('port: GUPPY_CONFIG.webPort'));
+  assert.ok(cfg.includes('host: host || true'));
+});
+
+test('+page.svelte imports inferAudioFolder and all helpers used by pickImportFolder and runAudit', () => {
+  const src = fs.readFileSync('src/routes/+page.svelte', 'utf8');
+  const importLine = src.split('\n').find(l => l.includes("from '$lib/guppyStore.js'")) || '';
+  for (const sym of ['inferAudioFolder', 'parseAudioFolderName', 'inferMetadata', 'inferFolder', 'parseLooseTvFilename']) {
+    assert.ok(importLine.includes(sym), `Expected +page.svelte to import ${sym}`);
+  }
+});
+
+test('pure text, tag, adult, byte, and runtime helpers behave accurately', () => {
+  assert.equal(store.editDistance('kitten', 'sitting'), 3);
+  assert.equal(store.editDistance('guppy', 'guppy'), 0);
+
+  assert.equal(store.isAdultEntry({ tags: 'cult, adult, 80s' }), true);
+  assert.equal(store.isAdultEntry({ tags: 'cult, sci-fi' }), false);
+
+  assert.deepEqual(store.splitTagsList(' noir, Thriller , 1970s '), ['noir', 'Thriller', '1970s']);
+  assert.equal(store.mergeKeywordsCsv('heist, noir', 'Noir, paris'), 'heist, noir, paris');
+
+  assert.equal(store.formatBytesCompact(0), '');
+  assert.equal(store.formatBytesCompact(5 * 1024 * 1024), '5MB');
+  assert.equal(store.formatBytesCompact(2 * 1024 * 1024 * 1024), '2.00GB');
+
+  assert.equal(store.computeRecordRuntimeMinutes([{ runtime: '3:00' }, { runtime: '4:00' }]), '7');
+
+  const parsed = store.parseBulkLines('The Third Man (1949) - Carol Reed\nSolaris (1972)\n');
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].title, 'The Third Man');
+  assert.equal(parsed[0].year, '1949');
+  assert.equal(parsed[0].director, 'Carol Reed');
+  assert.equal(parsed[1].title, 'Solaris');
+  assert.equal(parsed[1].year, '1972');
+});
+
+test('findTmdbByImdbId and searchWikipediaMovie return normalized candidates', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/3/find/tt0041959')) {
+      return new Response(JSON.stringify({
+        movie_results: [{ id: 1092, title: 'The Third Man', release_date: '1949-08-31', overview: 'Postwar Vienna.' }],
+        tv_results: []
+      }), { status: 200 });
+    }
+    if (u.includes('/3/movie/1092')) {
+      return new Response(JSON.stringify({
+        id: 1092,
+        title: 'The Third Man',
+        release_date: '1949-08-31',
+        credits: { crew: [{ job: 'Director', name: 'Carol Reed' }], cast: [{ name: 'Joseph Cotten' }] },
+        external_ids: { imdb_id: 'tt0041959' }
+      }), { status: 200 });
+    }
+    if (u.includes('/api/rest_v1/page/summary/')) {
+      return new Response(JSON.stringify({
+        title: 'The Third Man (1949 film)',
+        extract: 'The Third Man is a 1949 British film noir directed by Carol Reed and starring Joseph Cotten.'
+      }), { status: 200 });
+    }
+    if (u.includes('wikipedia.org/w/api.php')) {
+      return new Response(JSON.stringify({
+        query: {
+          search: [{ pageid: 42, title: 'The Third Man (1949 film)', snippet: '1949 British film noir directed by Carol Reed' }]
+        }
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  };
+  try {
+    const tmdbHits = await store.findTmdbByImdbId('tt0041959');
+    assert.equal(tmdbHits.length, 1);
+    assert.equal(tmdbHits[0].title, 'The Third Man');
+    assert.equal(tmdbHits[0].director, 'Carol Reed');
+
+    const wikiHits = await store.searchWikipediaMovie('The Third Man', '1949', 'Carol Reed');
+    assert.ok(wikiHits.length >= 1);
+    assert.ok(wikiHits[0].title.includes('The Third Man'));
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchEnrichedRecord fetches tracklist and cover art from MusicBrainz', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ws/2/release-group/rg-kind-of-blue')) {
+      return new Response(JSON.stringify({
+        id: 'rg-kind-of-blue',
+        title: 'Kind of Blue',
+        'first-release-date': '1959-08-17',
+        'artist-credit': [{ name: 'Miles Davis' }],
+        releases: [{ id: 'rel-kob-1', status: 'Official', 'track-count': 2 }]
+      }), { status: 200 });
+    }
+    if (u.includes('/ws/2/release/rel-kob-1')) {
+      return new Response(JSON.stringify({
+        id: 'rel-kob-1',
+        title: 'Kind of Blue',
+        date: '1959-08-17',
+        'label-info': [{ label: { name: 'Columbia' } }],
+        media: [{
+          position: 1,
+          tracks: [
+            { number: '1', title: 'So What', length: 562000, recording: { id: 'rec-1', title: 'So What', length: 562000 } },
+            { number: '2', title: 'Freddie Freeloader', length: 589000, recording: { id: 'rec-2', title: 'Freddie Freeloader', length: 589000 } }
+          ]
+        }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const enriched = await store.fetchEnrichedRecord({ mbid: 'rg-kind-of-blue', title: 'Kind of Blue', director: 'Miles Davis', year: '1959' });
+    assert.equal(enriched.title, 'Kind of Blue');
+    assert.equal(enriched.year, '1959');
+    assert.equal(enriched.countries, 'Columbia');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('saveWantedMovie and saveWantedRecord persist wanted movie and audio entries via Tauri SQL', async () => {
+  const origWindow = globalThis.window;
+  const sqlCalls = [];
+  globalThis.window = {
+    __GUPPY_FORCE_HOST__: true,
+    fetch: async () => new Response('{}', { status: 200 }),
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        if (cmd === 'plugin:sql|load') return 'sqlite:local_media.db';
+        if (cmd === 'plugin:sql|select') return [];
+        if (cmd === 'plugin:sql|execute') {
+          sqlCalls.push({ sql: args.query, params: args.values || [] });
+          return [1, 1];
+        }
+        return null;
+      }
+    }
+  };
+  try {
+    await store.saveWantedMovie({ id: 777, title: 'Le Samourai', year: '1967', director: 'Jean-Pierre Melville', watch_status: 'liked' });
+    await store.saveWantedRecord({ mbid: 'rg-blue-train', title: 'Blue Train', year: '1958', director: 'John Coltrane', watch_status: '' });
+    assert.ok(sqlCalls.some(q => q.sql.includes('INSERT INTO wishlist_videos') && q.params.includes('Le Samourai')));
+    assert.ok(sqlCalls.some(q => /INSERT(?: OR REPLACE)? INTO wishlist_videos/.test(q.sql) && q.params.includes('Blue Train') && q.sql.includes("'audio'")));
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test('MovieDetailView and PersonView preserve pink/blue/purple gender coloring', () => {
+  const mdvSrc = fs.readFileSync('src/lib/MovieDetailView.svelte', 'utf8');
+  const pvSrc = fs.readFileSync('src/lib/PersonView.svelte', 'utf8');
+  for (const hex of ['#b84a68', '#2b5b84', '#6b4c8a']) {
+    assert.ok(mdvSrc.includes(hex), `MovieDetailView missing gender color ${hex}`);
+    assert.ok(pvSrc.includes(hex), `PersonView missing gender color ${hex}`);
+  }
+});
+
+test('enrichFilmBatch hydrates tmdb_keywords, runtime, genres, and persists to uncataloged_titles', async () => {
+  const origWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const sqlWrites = [];
+  globalThis.window = {
+    __GUPPY_FORCE_HOST__: true,
+    fetch: (...a) => globalThis.fetch(...a),
+    location: { protocol: 'http:', hostname: '192.168.50.50' }
+  };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/3/movie/1092')) {
+      return new Response(JSON.stringify({
+        id: 1092,
+        title: 'The Third Man',
+        release_date: '1949-08-31',
+        runtime: 104,
+        production_countries: [{ iso_3166_1: 'GB', name: 'United Kingdom' }],
+        genres: [{ name: 'Film-Noir' }, { name: 'Thriller' }],
+        keywords: { keywords: [{ name: 'vienna' }, { name: 'penicillin' }] },
+        credits: { crew: [{ job: 'Director', name: 'Carol Reed' }], cast: [{ name: 'Joseph Cotten' }] },
+        external_ids: { imdb_id: 'tt0041959' }
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const res = await store.enrichFilmBatch([{ id: 1092, title: 'The Third Man', release_date: '1949-08-31' }]);
+    assert.equal(res[0].runtime, '104');
+    assert.equal(res[0].genres, 'Film-Noir, Thriller');
+    assert.ok(res[0].tmdb_keywords.includes('vienna'));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(res[0].countries, 'United Kingdom');
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('LoggedCard and MovieDetailView pass media_type to playInVlc so audio records open in RECORDS_ROOT', () => {
+  const lcSrc = fs.readFileSync('src/lib/LoggedCard.svelte', 'utf8');
+  const mdvSrc = fs.readFileSync('src/lib/MovieDetailView.svelte', 'utf8');
+  assert.ok(lcSrc.includes("playInVlc(item.folder_name, '', item.media_type)"));
+  assert.ok(mdvSrc.includes("playInVlc(movie.folder_name, '', movie.media_type)"));
+});
+
+test('fetchArtistDiscography does not attach Horace Silver records to Fawn Silver', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/ws/2/artist/')) {
+      return new Response(JSON.stringify({
+        artists: [{ id: 'horace-silver-id', name: 'Horace Silver', score: 96, aliases: [] }]
+      }), { status: 200 });
+    }
+    if (u.includes('/ws/2/release-group')) {
+      const q = decodeURIComponent(u);
+      const hits = q.includes('Horace Silver') ? [{ id: 'rg-song-for-my-father', title: 'Song for My Father', 'first-release-date': '1965-01-01', 'primary-type': 'Album' }] : [];
+      return new Response(JSON.stringify({ 'release-groups': hits }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  try {
+    const res = await store.fetchArtistDiscography('Fawn Silver');
+    assert.deepEqual(res, []);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchPersonFilmography resolves exact guest episode appearances on TV shows', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/3/search/person')) {
+      return new Response(JSON.stringify({ results: [{ id: 88101, name: 'Tina Louise', known_for_department: 'Acting', popularity: 12 }] }), { status: 200 });
+    }
+    if (u.includes('/3/person/88101/combined_credits')) {
+      return new Response(JSON.stringify({
+        cast: [{ id: 1900, media_type: 'tv', name: 'Knight Rider', first_air_date: '1982-09-26', character: 'Anne Tyler', episode_count: 1 }],
+        crew: []
+      }), { status: 200 });
+    }
+    if (u.includes('/3/tv/1900/season/1')) {
+      return new Response(JSON.stringify({
+        season_number: 1,
+        episodes: [{
+          episode_number: 17,
+          name: 'Chariot of Gold',
+          air_date: '1983-02-11',
+          guest_stars: [{ id: 88101, name: 'Tina Louise', character: 'Anne Tyler' }]
+        }]
+      }), { status: 200 });
+    }
+    if (u.includes('/3/tv/1900/season/2')) {
+      return new Response(JSON.stringify({ season_number: 2, episodes: [] }), { status: 200 });
+    }
+    if (u.includes('/3/tv/1900')) {
+      return new Response(JSON.stringify({
+        id: 1900,
+        name: 'Knight Rider',
+        seasons: [{ season_number: 1 }, { season_number: 2 }]
+      }), { status: 200 });
+    }
+    if (u.includes('/3/person/88101')) {
+      return new Response(JSON.stringify({ id: 88101, name: 'Tina Louise', gender: 1, birthday: '1934-02-11' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  };
+  try {
+    const res = await store.fetchPersonFilmography('Tina Louise');
+    assert.equal(res.tvShows.length, 1);
+    assert.equal(res.tvShows[0].matched_episodes.length, 1);
+    assert.equal(res.tvShows[0].matched_episodes[0].episode_number, 17);
+    assert.equal(res.tvShows[0].matched_episodes[0].name, 'Chariot of Gold');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});
+
+test('fetchPersonFilmography resolves episodes via person tv_credits and credit endpoint even beyond 8 shows', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  globalThis.window = { fetch: (...a) => globalThis.fetch(...a) };
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/3/search/person')) {
+      return new Response(JSON.stringify({ results: [{ id: 55123, name: 'Frankie Avalon', known_for_department: 'Acting', popularity: 15 }] }), { status: 200 });
+    }
+    if (u.includes('/3/person/55123/combined_credits')) {
+      const extraShows = Array.from({ length: 9 }, (_, i) => ({
+        id: 2000 + i, media_type: 'tv', name: `Show ${i + 1}`, first_air_date: `198${i}-01-01`, character: 'Guest', episode_count: 1
+      }));
+      return new Response(JSON.stringify({
+        cast: [
+          ...extraShows,
+          { id: 3001, media_type: 'tv', name: 'Police Story', first_air_date: '1973-09-25', character: 'Louie', episode_count: 1 },
+          { id: 3002, media_type: 'tv', name: 'Easy Does It... Starring Frankie Avalon', first_air_date: '1976-08-25', character: 'Host', episode_count: 4 }
+        ],
+        crew: []
+      }), { status: 200 });
+    }
+    if (u.includes('/3/person/55123/tv_credits')) {
+      return new Response(JSON.stringify({
+        cast: [{ id: 3001, credit_id: 'cred-ps-1', character: 'Louie' }],
+        crew: []
+      }), { status: 200 });
+    }
+    if (u.includes('/3/credit/cred-ps-1')) {
+      return new Response(JSON.stringify({
+        media: {
+          character: 'Louie',
+          episodes: [{ season_number: 2, episode_number: 14, name: 'The Execution', air_date: '1975-01-14' }]
+        }
+      }), { status: 200 });
+    }
+    if (u.includes('/3/tv/')) {
+      return new Response(JSON.stringify({ seasons: [{ season_number: 1 }, { season_number: 2 }] }), { status: 200 });
+    }
+    if (u.includes('/3/person/55123')) {
+      return new Response(JSON.stringify({ id: 55123, name: 'Frankie Avalon', gender: 2, birthday: '1940-09-18' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  };
+  try {
+    const res = await store.fetchPersonFilmography('Frankie Avalon');
+    const policeStory = res.tvShows.find(s => s.id === 3001);
+    const easyDoesIt = res.tvShows.find(s => s.id === 3002);
+    assert.equal(policeStory.matched_episodes.length, 1);
+    assert.equal(policeStory.matched_episodes[0].season_number, 2);
+    assert.equal(policeStory.matched_episodes[0].episode_number, 14);
+    assert.equal(policeStory.matched_episodes[0].name, 'The Execution');
+    assert.equal(easyDoesIt.role, 'Host');
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+  }
+});

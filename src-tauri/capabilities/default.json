@@ -38,6 +38,9 @@
           "url": "https://*.wikipedia.org/**"
         },
         {
+          "url": "https://wikipedia.org**"
+        },
+        {
           "url": "https://wikimedia.org/**"
         },
         {

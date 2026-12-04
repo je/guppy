@@ -205,7 +205,16 @@
   {#if loading}
     <p class="muted">Searching TMDb…</p>
   {:else if results}
-    {#if results.queryName}<div class="section-bar"><h2>Results for “{results.queryName}”</h2></div>{/if}
+    {#if results.queryName}
+      <div class="section-bar" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <h2>Results for “{results.queryName}”</h2>
+        {#if !results.people?.length}
+          <button type="button" class="btn-secondary" on:click={() => onSelectPerson?.(results.queryName, null)}>
+            Browse Credits &amp; Discography for “{results.queryName}”
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if results.people?.length > 0}
       <div class="section-bar">
         <h2>{results.people.length} Cast and Crew</h2>
@@ -564,7 +573,49 @@
       </div>
     {/if}
 
-    {#if !results.people?.length && !results.movies?.length && !results.tvShows?.length}
+    {#if results.records?.length > 0}
+      <div class="section-bar">
+        <h2>{results.records.length} {results.records.length === 1 ? 'Record' : 'Records'}</h2>
+      </div>
+      <div class="grid-3">
+        {#each results.records as rec (rec.mbid || rec.id)}
+          {@const match = databaseEntries.find(d => (d.media_type || 'movie') === 'audio' && ((rec.mbid && d.mbid && String(d.mbid).toLowerCase() === String(rec.mbid).toLowerCase()) || d.title?.toLowerCase() === rec.title?.toLowerCase()))}
+          <article class="catalog-entry">
+            <div class="entry-body">
+              <button type="button" class="poster-btn" on:click={() => onOpenMovie?.(match || rec)} title="Open record details">
+                {#if rec.poster_url}
+                  <img src={rec.poster_url.replace('/front-500', '/front-250')} alt={rec.title} class="poster" loading="lazy" decoding="async" on:error={(e) => { e.currentTarget.style.display = 'none'; if (e.currentTarget.nextElementSibling) e.currentTarget.nextElementSibling.style.display = 'flex'; }} />
+                  <div class="poster-blank" style="display: none;">No Cover</div>
+                {:else}
+                  <div class="poster-blank">No Cover</div>
+                {/if}
+              </button>
+              <div class="meta-col">
+                <div class="title-line">
+                  <button type="button" class="person-link title g-st-6599cf" on:click={() => onOpenMovie?.(match || rec)}>{rec.title}</button>
+                  <span class="mono">({rec.year || 'n.d.'})</span>
+                </div>
+                <div class="badge-action-row g-st-62766d">
+                  <div>
+                    {#if match}<span class="tag tag-owned">{match.status === 'wanted' ? 'Not Available' : (match.quality || 'In Catalog')}</span>{:else}<span class="tag tag-wanted">Not in Catalog</span>{/if}
+                  </div>
+                </div>
+                {#if rec.director}
+                  <div class="credits">
+                    {#each rec.director.split(',').map(s => s.trim()).filter(Boolean) as artistPart, i}
+                      {#if i > 0}, {/if}
+                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(artistPart)}>{artistPart}</button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </div>
+          </article>
+        {/each}
+      </div>
+    {/if}
+
+    {#if !results.people?.length && !results.movies?.length && !results.tvShows?.length && !results.records?.length}
       <p class="empty-note">No matches found for “{results.queryName}”.</p>
     {/if}
   {/if}

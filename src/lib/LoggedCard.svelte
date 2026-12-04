@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { autoGrow } from '$lib/autoGrow.js';
   import Icon from '$lib/Icon.svelte';
-  import { getPrimaryVideoExt, THE_MOVIES_ROOT, MEDIA_ROOT, TV_ROOT } from '$lib/guppyStore.js';
+  import { getPrimaryVideoExt, THE_MOVIES_ROOT, MEDIA_ROOT, TV_ROOT, getCachedRecordCoverUrl } from '$lib/guppyStore.js';
   import { exists } from '@tauri-apps/plugin-fs';
   import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
   import { getMediaRoot, fetchMovieKeywords, computeSeasonWatchStatus, playInVlc, resolveLocalMediaPath, probeVideoPath, splitTagsList, fetchImdbKeywords, saveImdbKeywordsForEntry } from '$lib/guppyStore.js';
@@ -50,7 +50,17 @@
     } catch (_) {}
   });
   export let successMessage = '';
+  export let cardNotice = null;
+  export let undoBusy = false;
+  export let onUndoActivity = null;
 
+  $: cardRuntime = (() => {
+    if (item?.runtime) return item.runtime;
+    if (item?.media_type === 'audio' && item?.episodes_json) {
+      try { return computeRecordRuntimeMinutes(JSON.parse(item.episodes_json)); } catch (_) {}
+    }
+    return '';
+  })();
   $: isAdultCard = String(item?.tags || '').toLowerCase().split(',').map(s => s.trim()).includes('adult');
   $: auditIconColor = item?.watch_status === 'liked'
     ? '#2b7a3d'
@@ -86,7 +96,7 @@
   let queryTitle = item.title || '';
   let queryYear = item.year || '';
   let queryDirector = item.director || '';
-  let queryMediaType = item.media_type === 'tv' ? 'tv' : 'movie';
+  let queryMediaType = item.media_type === 'audio' ? 'audio' : item.media_type === 'tv' ? 'tv' : 'movie';
   let editingPoster = false;
   let justMatched = false;
   let localSuccessMessage = '';
@@ -184,18 +194,29 @@
     queryTitle = item.title || '';
     queryYear = item.year || '';
     queryDirector = item.director || '';
-    queryMediaType = item.media_type === 'tv' ? 'tv' : 'movie';
+    queryMediaType = item.media_type === 'audio' ? 'audio' : item.media_type === 'tv' ? 'tv' : 'movie';
     showLookupBox = !showLookupBox;
   }
 
   async function selectMatch(match) {
     if (!onSelect) return;
+    localSuccessIsError = false;
+    localSuccessMessage = `Applying "${match.title || item.title}"…`;
     const result = await onSelect?.(match);
-    if (result === false) return;
+    if (result === false) {
+      localSuccessIsError = true;
+      localSuccessMessage = `Failed to update "${match.title || item.title}".`;
+      return;
+    }
 
     const sequence = ++successSequence;
+    const isAudioMatch = item.media_type === 'audio' || match.media_type === 'audio';
     const imdbId = result?.imdb_id || match.imdb_id || '';
-    localSuccessIsError = ['failed', 'incomplete'].includes(result?.imdb_lookup_status);
+    const mbid = result?.mbid || match.mbid || '';
+    localSuccessIsError = !isAudioMatch && ['failed', 'incomplete'].includes(result?.imdb_lookup_status);
+    if (isAudioMatch) {
+      localSuccessMessage = `Updated "${match.title || item.title}"${mbid ? ` · MusicBrainz ${mbid.slice(0, 8)}` : ''}`;
+    } else
     if (localSuccessIsError) {
       const lookupOutcome = result.imdb_lookup_status === 'incomplete' ? 'was incomplete' : 'failed';
       localSuccessMessage = `Updated "${match.title || item.title}", but IMDb lookup ${lookupOutcome}: ${result.imdb_lookup_error || 'lookup service unavailable.'}`;
@@ -301,10 +322,10 @@
     title="{item.title} ({item.year || 'n.d.'})"
     on:click={() => onOpenMovie?.(item)}
   >
-    <div class="poster-frame">
+    <div class="poster-frame" style={item.media_type === 'audio' ? 'aspect-ratio: 1 / 1;' : ''}>
       {#if item.poster_url}
         <img
-          src={item.poster_url}
+          src={item.media_type === 'audio' && item.poster_url ? item.poster_url.replace('/front-500', '/front-250') : item.poster_url}
           alt={item.title}
           on:error={(e) => { e.currentTarget.style.display = 'none'; }}
         />
@@ -337,13 +358,24 @@
   <article
     class="catalog-entry"
     class:entry-row={auditIconTitle}
-    class:is-ready={justMatched || Boolean(successMessage)}
+    class:is-ready={justMatched || Boolean(successMessage) || Boolean(cardNotice)}
+    class:has-card-overlay={Boolean(cardNotice)}
     class:media-tv={item.media_type === 'tv'}
     class:media-movie={(item.media_type || 'movie') === 'movie'}
     class:flag-owned={onDrive && item.status !== 'wanted'}
     class:flag-missing={!onDrive && item.status !== 'wanted'}
     class:flag-wanted={item.status === 'wanted'}
   >
+    {#if cardNotice}
+      <div class="success-banner card-status-overlay" role="status" aria-live="polite">
+        <span class="card-status-overlay-text">{cardNotice.message}</span>
+        {#if cardNotice.id && onUndoActivity}
+          <button type="button" class="btn btn-sm" disabled={undoBusy} on:click|stopPropagation={() => onUndoActivity(cardNotice.id)}>
+            {undoBusy ? 'Undoing…' : 'Undo'}
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if successMessage || localSuccessMessage}
       <div class:success-banner={!localSuccessIsError} class:error-banner={localSuccessIsError} class="card-success-banner" role={localSuccessIsError ? 'alert' : 'status'} aria-live="polite">{successMessage || localSuccessMessage}</div>
     {/if}
@@ -397,25 +429,33 @@
         {#if statusNote}
           <div class="mono" style="font-size: 0.74rem; color: #8a5300; margin: 2px 0 4px;">{statusNote}</div>
         {/if}
+        {#if item.media_type === 'audio' && item.director}
+          {@const audioArtists = item.director.split(',').map(s => s.trim()).filter(Boolean)}
+          <div class="credits" style="margin: 2px 0 4px;">
+            {#each audioArtists as dir, idx}
+              <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), { title: item.title, ttId: item.imdb_id, tmdbId: item.tmdb_id || item.id, mediaType: item.media_type || 'movie' })}>{dir}{idx < audioArtists.length - 1 ? ',' : ''}</button>{idx < audioArtists.length - 1 ? ' ' : ''}
+            {/each}
+          </div>
+        {/if}
         <div class="badge-action-row">
-          {#if auditIconTitle}
-            <button
-              type="button"
-              class="icon-btn"
-              style="color: {auditIconColor}; border-color: {auditIconColor};"
-              title="Open details"
-              aria-label="Open details"
-              on:click={() => onOpenMovie?.(item)}
-            >
-              {#if item.media_type === 'tv'}
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>
-              {:else if isAdultCard}
-                <Icon name="adult" size={13} />
-              {:else}
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M17 3v18"/><path d="M3 12h18"/></svg>
-              {/if}
-            </button>
-          {/if}
+          <button
+            type="button"
+            class="icon-btn"
+            style={auditIconTitle ? `color: ${auditIconColor}; border-color: ${auditIconColor};` : ''}
+            title="Open details"
+            aria-label="Open details"
+            on:click={() => onOpenMovie?.(item)}
+          >
+            {#if item.media_type === 'audio'}
+              <Icon name="disc" size={13} />
+            {:else if item.media_type === 'tv'}
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>
+            {:else if isAdultCard}
+              <Icon name="adult" size={13} />
+            {:else}
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M17 3v18"/><path d="M3 12h18"/></svg>
+            {/if}
+          </button>
           {#if isIncompleteSeason}
             <span class="tag tag-wanted">Incomplete</span>
           {:else if item.status === 'wanted'}
@@ -476,7 +516,7 @@
               <button
                 type="button"
                 class="icon-btn"
-                on:click={() => playInVlc(item.folder_name, '', item.media_type === 'tv')}
+                on:click={() => playInVlc(item.folder_name, '', item.media_type)}
                 title="Play in VLC"
                 aria-label="Play in VLC"
               >
@@ -528,21 +568,21 @@
             </span>
           </div>
         </div>
-            {#if item.runtime || item.countries || item.genres}<div class="spec-strip" style="margin: 2px 0 4px;">{#if item.runtime}<span>{item.runtime} min</span>{/if}{#if item.countries}<span class="spec-item">{item.countries}</span>{/if}{#if item.genres}<span class="spec-item">{#each item.genres.split(',').map(s => s.trim()).filter(Boolean) as g, gIdx}{#if gIdx > 0}{ ', ' }{/if}<button type="button" class="person-link" style="color: inherit;" on:click|stopPropagation={() => onTagClick?.(g.toLowerCase())}>{g}</button>{/each}</span>{/if}</div>{/if}
-            {#if item.director || item.cast_list}
+            {#if cardRuntime || item.countries || (item.media_type !== 'audio' && item.genres)}<div class="spec-strip" style="margin: 2px 0 4px;">{#if cardRuntime}<span>{cardRuntime} min</span>{/if}{#if item.countries}<span class="spec-item">{#if item.media_type === 'audio'}{@const lblList = item.countries.split(',').map(s => s.trim()).filter(Boolean)}{#each lblList as lbl, lIdx}<button type="button" class="person-link" style="color: inherit;" on:click|stopPropagation={() => onTagClick?.(`label:"${lbl}"`)} title={`Filter records on ${lbl}`}>{lbl}{lIdx < lblList.length - 1 ? ',' : ''}</button>{lIdx < lblList.length - 1 ? ' ' : ''}{/each}{:else}{item.countries}{/if}</span>{/if}{#if item.media_type !== 'audio' && item.genres}{@const genreList = item.genres.split(',').map(s => s.trim()).filter(Boolean)}<span class="spec-item">{#each genreList as g, gIdx}<button type="button" class="person-link" style="color: inherit;" on:click|stopPropagation={() => onTagClick?.(g.toLowerCase())}>{g}{gIdx < genreList.length - 1 ? ',' : ''}</button>{gIdx < genreList.length - 1 ? ' ' : ''}{/each}</span>{/if}</div>{/if}
+            {#if (item.media_type !== 'audio' && item.director) || item.cast_list}
             <div class="credits">
                 {#if item.director}
-                Dir.
-                {#each item.director.split(',').map(s => s.trim()).filter(Boolean) as dir, idx}
-                    {#if idx > 0}, {/if}
-                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), item.title)}>{dir}</button>
+                {#if item.media_type !== 'audio'}Dir. {/if}
+                {@const dirList = item.director.split(',').map(s => s.trim()).filter(Boolean)}
+                {#each dirList as dir, idx}
+                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), { title: item.title, ttId: item.imdb_id, tmdbId: item.tmdb_id || item.id, mediaType: item.media_type || 'movie' })}>{dir}{idx < dirList.length - 1 ? ',' : ''}</button>{idx < dirList.length - 1 ? ' ' : ''}
                 {/each}
                 {/if}
                 {#if item.director && item.cast_list} · {/if}
                 {#if item.cast_list}
-                {#each item.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, idx}
-                    {#if idx > 0}, {/if}
-                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), item.title)}>{actor}</button>
+                {@const castList = item.cast_list.split(',').map(s => s.trim()).filter(Boolean)}
+                {#each castList as actor, idx}
+                    <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), { title: item.title, ttId: item.imdb_id, tmdbId: item.tmdb_id || item.id, mediaType: item.media_type || 'movie' })}>{actor}{idx < castList.length - 1 ? ',' : ''}</button>{idx < castList.length - 1 ? ' ' : ''}
                 {/each}
                 {/if}
             </div>
@@ -633,7 +673,7 @@
           </form>
         {/if}
 
-        {#if layout === 'cards' && item.overview}
+        {#if layout === 'cards' && item.overview && !(item.media_type === 'audio' && /^Album(?:\s*·\s*Original:\s*\d{4})?$/i.test(item.overview.trim()))}
           <p class="synopsis">{item.overview}</p>
         {/if}
       </div>
@@ -654,11 +694,11 @@
             type="button"
             class="btn-secondary"
             style="display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 0; border-right: none; flex-shrink: 0;"
-            on:click={() => queryMediaType = queryMediaType === 'tv' ? 'movie' : 'tv'}
-            title={queryMediaType === 'tv' ? 'TV lookup (click to switch to Movie)' : 'Movie lookup (click to switch to TV)'}
+            on:click={() => queryMediaType = queryMediaType === 'movie' ? 'tv' : queryMediaType === 'tv' ? 'audio' : 'movie'}
+            title={queryMediaType === 'audio' ? 'Record lookup (click to switch to Movie)' : queryMediaType === 'tv' ? 'TV lookup (click to switch to Record)' : 'Movie lookup (click to switch to TV)'}
             aria-label={queryMediaType === 'tv' ? 'TV lookup' : 'Movie lookup'}
           >
-            <Icon name={queryMediaType === 'tv' ? 'tv' : 'movie'} size={14} />
+            <Icon name={queryMediaType === 'audio' ? 'disc' : queryMediaType === 'tv' ? 'tv' : 'movie'} size={14} />
           </button>
           <input
             type="text"
@@ -667,7 +707,7 @@
             bind:value={combinedLookup}
           />
         </div>
-        <button type="submit" class="btn-save">TMDb</button>
+        <button type="submit" class="btn-save">{queryMediaType === 'audio' ? 'MusicBrainz' : 'TMDb'}</button>
         {#if onWikiLookup}
           <button type="button" class="btn-secondary" on:click={() => { parseCombinedLookup(); onWikiLookup?.(queryTitle, queryYear, queryDirector); }}>Wiki</button>
         {/if}
@@ -694,7 +734,7 @@
                 {#if match.season_number}
                   <span class="tag">Season {match.season_number}</span>
                 {/if}
-                <span class="mono">({match.release_date?.slice(0, 4) || 'n.d.'})</span>
+                <span class="mono">({match.year || match.release_date?.slice(0, 4) || 'n.d.'})</span>
               </div>
               {#if match.media_type === 'tv' && match.seasons?.length > 0}
                 <div class="season-badges g-st-ad95c7">
@@ -713,17 +753,17 @@
 
                 <div class="credits">
                   {#if match.director}
-                    Dir.
+                    {#if match.media_type !== 'audio'}Dir. {/if}
                     {#each match.director.split(',').map(s => s.trim()).filter(Boolean) as dir, idx}
                       {#if idx > 0}, {/if}
-                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), item.title)}>{dir}</button>
+                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir, resolveCardPersonId(dir), { title: item.title, ttId: item.imdb_id, tmdbId: item.tmdb_id || item.id, mediaType: item.media_type || 'movie' })}>{dir}</button>
                     {/each}
                   {/if}
                   {#if match.director && match.cast_list} · {/if}
                   {#if match.cast_list}
                     {#each match.cast_list.split(',').map(s => s.trim()).filter(Boolean) as actor, idx}
                       {#if idx > 0}, {/if}
-                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), item.title)}>{actor}</button>
+                      <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor, resolveCardPersonId(actor), { title: item.title, ttId: item.imdb_id, tmdbId: item.tmdb_id || item.id, mediaType: item.media_type || 'movie' })}>{actor}</button>
                     {/each}
                   {/if}
                 </div>

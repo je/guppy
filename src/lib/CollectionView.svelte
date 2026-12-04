@@ -20,6 +20,9 @@
   let probeStatusNote = '';
   export let onWatchStatus;
   export let onOpenMovie;
+  export let undoNotice = null;
+  export let undoBusy = false;
+  export let onUndoActivity = null;
   export let typeFilter = 'all';
   export let searchFilter = '';
   export let collectionFilter = 'collected';
@@ -118,36 +121,30 @@
 <section class="collection-section">
   <div class="section-bar">
     <div class="controls">
-      <div class="filter-tabs">
-        <button type="button" class:active={typeFilter === 'all'} on:click={() => typeFilter = 'all'}>
-          <span>All</span>
+      <div class="filter-tabs" role="group" aria-label="Filter by media type">
+        <button type="button" class:active={typeFilter === 'all'} on:click={() => typeFilter = 'all'} title="All media" aria-label="All">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
         </button>
-        <button type="button" class:active={typeFilter === 'movie'} on:click={() => typeFilter = 'movie'}>
-          <Icon name="movie" size={12} />
-          <span>Movies</span>
+        <button type="button" class:active={typeFilter === 'movie'} on:click={() => typeFilter = 'movie'} title="Movies" aria-label="Movies">
+          <Icon name="movie" size={13} />
         </button>
-        <button type="button" class:active={typeFilter === 'tv'} on:click={() => typeFilter = 'tv'}>
-          <Icon name="tv" size={12} />
-          <span>TV</span>
+        <button type="button" class:active={typeFilter === 'tv'} on:click={() => typeFilter = 'tv'} title="TV Shows" aria-label="TV">
+          <Icon name="tv" size={13} />
         </button>
-        <button type="button" class:active={typeFilter === 'audio'} on:click={() => typeFilter = 'audio'}>
-          <Icon name="disc" size={12} />
-          <span>Records</span>
+        <button type="button" class:active={typeFilter === 'audio'} on:click={() => typeFilter = 'audio'} title="Records" aria-label="Records">
+          <Icon name="disc" size={13} />
         </button>
       </div>
 
-      <div class="filter-tabs">
-        <button type="button" class:active={collectionFilter === 'all'} on:click={() => collectionFilter = 'all'}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-          <span>All</span>
+      <div class="filter-tabs" role="group" aria-label="Filter by collection status">
+        <button type="button" class:active={collectionFilter === 'all'} on:click={() => collectionFilter = 'all'} title="All statuses" aria-label="All">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
         </button>
-        <button type="button" class:active={collectionFilter === 'collected'} on:click={() => collectionFilter = 'collected'}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-          <span>Collected</span>
+        <button type="button" class:active={collectionFilter === 'collected'} on:click={() => collectionFilter = 'collected'} title="Collected" aria-label="Collected">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
         </button>
-        <button type="button" class:active={collectionFilter === 'wanted'} on:click={() => collectionFilter = 'wanted'}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span>Not Available</span>
+        <button type="button" class:active={collectionFilter === 'wanted'} on:click={() => collectionFilter = 'wanted'} title="Not Available" aria-label="Not Available">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
         </button>
       </div>
 
@@ -211,7 +208,7 @@
         </button>
       </div>
 
-      <textarea rows="1" class="search-input" use:autoGrow={searchFilter} placeholder="Filter title, director, cast, tags, clips…" bind:value={searchFilter} on:click={() => { if (searchFilter) searchFilter = ''; }} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.preventDefault(); }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box;"></textarea>
+      <textarea rows="1" class="search-input" use:autoGrow={searchFilter} placeholder={typeFilter === 'audio' ? 'Filter album, artist, tags…' : 'Filter title, director/artist, cast, tags, clips…'} bind:value={searchFilter} on:click={() => { if (searchFilter) searchFilter = ''; }} on:keydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) e.preventDefault(); }} style="resize: none; overflow: hidden; min-height: 30px; line-height: 1.3; padding: 5px 8px; box-sizing: border-box;"></textarea>
     </div>
   </div>
 
@@ -242,6 +239,9 @@
     {#each displayedEntries as item (item.id ?? item.folder_name)}
       <LoggedCard
         {item}
+        cardNotice={undoNotice && undoNotice.folderName === item.folder_name ? undoNotice : null}
+        {undoBusy}
+        {onUndoActivity}
         layout={layoutMode}
         onDrive={diskFolders.includes(item.folder_name)}
         results={Reflect.get(searchResults, `db:${item.folder_name}`)}

@@ -70,6 +70,8 @@
   }
 
   $: isTv = data?.media_type === 'tv';
+  $: isAudio = data?.media_type === 'audio';
+  $: incomingAudioFiles = isAudio && Array.isArray(item?.files) ? item.files : [];
   $: seasonNum = Number(data?.season_number) || 1;
   $: existingSeason = isTv && data?.title
     ? databaseEntries.find(d =>
@@ -359,7 +361,7 @@
       {#if data?.director || data?.cast_list}
         <div class="credits">
           {#if data.director}
-            Dir.
+            {#if !isAudio}Dir. {/if}
             {#each data.director.split(',').map(s => s.trim()).filter(Boolean) as dir, idx}
               {#if idx > 0}, {/if}
               <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(dir)}>{dir}</button>
@@ -372,7 +374,7 @@
               <button type="button" class="person-link" on:click|stopPropagation={() => onPersonClick?.(actor)}>{actor}</button>
             {/each}
           {/if}
-          {#if data.imdb_id} · <span class="mono">{data.imdb_id}</span>{/if}
+          {#if data.imdb_id} · <span class="mono">{data.imdb_id}</span>{/if}{#if isAudio && data.edition_year && String(data.edition_year) !== String(data.year)} · <span class="tag">{data.edition || `${data.edition_year} Edition`}</span>{:else if isAudio && data.edition} · <span class="tag">{data.edition}</span>{/if}
         </div>
       {/if}
 
@@ -392,6 +394,39 @@
       {/if}
     </div>
   </div>
+
+  {#if isAudio && (seasonEpisodes.length > 0 || incomingAudioFiles.length > 0)}
+    {@const totalRows = Math.max(seasonEpisodes.length, incomingAudioFiles.length)}
+    <div class="sub-block g-st-d88c72">
+      <div class="g-st-ecac07">
+        Tracklist ({incomingAudioFiles.length} {incomingAudioFiles.length === 1 ? 'file' : 'files'} in folder{#if seasonEpisodes.length > 0} · {seasonEpisodes.length} on MusicBrainz{/if})
+      </div>
+      <div class="episode-list">
+        {#each Array.from({ length: totalRows }, (_, idx) => idx) as idx (idx)}
+          {@const tr = seasonEpisodes.at(idx)}
+          {@const incFile = incomingAudioFiles.at(idx)}
+          <div class="episode-row" class:ep-missing={!incFile}>
+            <div class="episode-top">
+              <div>
+                <span class="mono">{String(idx + 1).padStart(2, '0')}</span>
+                <strong>{fixMojibake(tr ? tr.name : incFile?.name?.replace(/^.*\//, '').replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, ''))}</strong>
+                {#if tr?.runtime}<span class="mono muted"> ({tr.runtime})</span>{/if}
+                {#if incFile && tr}
+                  <span class="tag g-st-e3ec32" title={incFile.name}>{incFile.name.replace(/^.*\//, '')}</span>
+                {:else if incFile && seasonEpisodes.length === 0}
+                  <span class="tag g-st-e3ec32" title={incFile.name}>In folder</span>
+                {:else if incFile && !tr}
+                  <span class="tag tag-wanted g-st-e3ec32" title={incFile.name}>Extra track · {incFile.name.replace(/^.*\//, '')}</span>
+                {:else}
+                  <span class="tag tag-wanted g-st-e3ec32">Missing file</span>
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   {#if isTv && seasonEpisodes.length > 0}
     <div class="sub-block g-st-d88c72">

@@ -21,6 +21,7 @@ export const GUPPY_CONFIG = {
   tmdbApiBase: ['https:/', 'api.themoviedb.org', '3'].join('/'),
   tmdbImgBase: ['https:/', 'image.tmdb.org', 't', 'p', 'w300'].join('/'),
   wikidataApiBase: 'https://www.wikidata.org/w/api.php',
+  wikipediaApiBase: ['https:/', 'en.wikipedia.org', 'w', 'api.php'].join('/'),
   imdbSuggestBase: 'https://v2.sg.media-imdb.com/suggestion',
   videoExts: ['.mp4', '.mkv', '.avi', '.mov', '.m4v', '.wmv', '.webm']
 };

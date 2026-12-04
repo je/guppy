@@ -12,13 +12,15 @@
   import GuppyHeader from '$lib/GuppyHeader.svelte';
   import { discoverImportFolder } from '$lib/importDiscovery.js';
   import { scanLibrary } from '$lib/libraryScan.js';
-  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, RECORDS_ROOT, VIDEO_EXTS, AUDIO_EXTS, parseAudioFolderName, searchMusicBrainz, fetchEnrichedRecord, saveRecordToLibrary, saveWantedRecord, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies , matchesCatalogQuery } from '$lib/guppyStore.js';
+  import { GUPPY_CONFIG, MEDIA_ROOT, TV_ROOT, THE_MOVIES_ROOT, RECORDS_ROOT, VIDEO_EXTS, AUDIO_EXTS, parseAudioFolderName, inferAudioFolder, searchMusicBrainz, fetchArtistDiscography, fetchEnrichedRecord, saveRecordToLibrary, saveWantedRecord, readDir, writeTextFile, initDb, inferMetadata, inferFolder, searchTmdb, findTmdbByImdbId, searchWikipediaMovie, fetchPersonFilmography, buildLocalPersonFilmography, fetchEnrichedMovie, saveToLibrary, saveWantedMovie, updateExistingCatalogEntry, updateMovieTagsAndClips, syncAllJellyfinSidecars, removeMovieFromLibrary, updateMovieWatchStatus, undoActivity, searchUniversal, searchTmdbTv, fetchTvSeasonDetails, saveTvSeasonToLibrary, saveWantedTvSeason, updateSeasonEpisodes, computeSeasonWatchStatus, parseLooseTvFilename, exportCatalogToJson, reconcileTvEpisodesOnDisk, backfillMissingTvMetadata, backfillMissingMovieMetadata, backfillMissingTmdbKeywords, backfillMissingDetails, backfillAllPersons, detectMissingQualities, probeItemQuality, probeVideoPath, mergeSourceWithResolution, auditAllQualityMismatches, applyProbedQuality, isRemoteClient, getConnectionStatus, mountSharedDrive,migrateNonAdultMovies , matchesCatalogQuery } from '$lib/guppyStore.js';
 
   let viewMode = 'collection';
+  let orphanRoots = {};
   let catalogShuffleSeed = Math.random();
   let catalogVisibleLimit = 60;
   let catalogSortBy = 'shuffle';
   let catalogLayoutMode = 'cards';
+  let personStatusFilter = 'all';
   let savedCatalogScrollY = 0;
   let prevViewMode = 'collection';
   $: if (viewMode !== prevViewMode) {
@@ -42,6 +44,11 @@
   let activePersonData = null;
   let loadingPerson = false;
   let statusMsg = '';
+  let statusMsgTimer = null;
+  $: if (statusMsg) {
+    if (statusMsgTimer) clearTimeout(statusMsgTimer);
+    statusMsgTimer = setTimeout(() => { statusMsg = ''; }, 4000);
+  }
   let statusTimer = null;
   let undoNotice = null;
   let undoTimer = null;
@@ -63,9 +70,15 @@
       if (statusMsg === msg) statusMsg = '';
     }, 4000);
   }
-  function offerUndo(activityId, message) {
+  function formatWatchStatusName(s) {
+    if (s === "liked") return "Seen & Liked";
+    if (s === "unfinished") return "Unfinished";
+    if (s === "disliked") return "Seen & Disliked";
+    return "Unseen";
+  }
+  function offerUndo(activityId, message, folderName = "") {
     if (!activityId) return;
-    undoNotice = { id: activityId, message };
+    undoNotice = { id: activityId, message, folderName };
     if (undoTimer) clearTimeout(undoTimer);
     undoTimer = setTimeout(() => {
       if (undoNotice?.id === activityId) undoNotice = null;
@@ -74,19 +87,26 @@
   async function handleUndoActivity(activityId) {
     if (undoBusy) return;
     undoBusy = true;
+    const prevFolder = undoNotice?.folderName || "";
+    const wasCardOverlay = viewMode === "collection" && Boolean(prevFolder);
     try {
       await undoActivity(activityId);
-      void runAudit();
-      undoNotice = { id: null, message: 'Action undone.' };
-      if (undoTimer) clearTimeout(undoTimer);
-      undoTimer = setTimeout(() => {
-        if (undoNotice?.message === 'Action undone.') undoNotice = null;
-      }, 4000);
-    } catch (err) {
-      if (undoNotice?.id === activityId) {
-        undoNotice = { id: activityId, message: `Undo failed: ${String(err)}` };
+      await runAudit();
+      if (wasCardOverlay) {
+        undoNotice = { id: null, message: "Action undone.", folderName: prevFolder };
+        if (undoTimer) clearTimeout(undoTimer);
+        undoTimer = setTimeout(() => {
+          if (undoNotice?.message === "Action undone.") undoNotice = null;
+        }, 2500);
+      } else {
+        undoNotice = { id: null, message: "Action undone.", folderName: "" };
+        if (undoTimer) clearTimeout(undoTimer);
+        undoTimer = setTimeout(() => {
+          if (undoNotice?.message === "Action undone.") undoNotice = null;
+        }, 2500);
       }
-      throw err;
+    } catch (err) {
+      statusMsg = `Undo failed: ${err}`;
     } finally {
       undoBusy = false;
     }
@@ -114,7 +134,15 @@
     viewMode = 'search';
     loadingUniversal = true;
     try {
-      universalResults = await searchUniversal(q);
+      const uRes = await searchUniversal(q);
+      universalResults = uRes;
+      if (uRes?.queryName && !/\[adult\]/i.test(q)) {
+        searchMusicBrainz(uRes.queryName, '', '', 6).then((recs) => {
+          if (universalResults?.queryName === uRes.queryName && recs?.length) {
+            universalResults = { ...universalResults, records: recs };
+          }
+        }).catch(() => {});
+      }
     } catch (err) {
       statusMsg = `Search failed: ${err}`;
     } finally {
@@ -200,6 +228,7 @@
       databaseEntries = snapshot.databaseEntries;
       diskFolders = snapshot.diskFolders;
       orphans = snapshot.orphans;
+      orphanRoots = snapshot.orphanRoots || {};
       if (activeMovie?.folder_name) {
         const refreshed = databaseEntries.find(e => e.folder_name === activeMovie.folder_name);
         if (refreshed) activeMovie = refreshed;
@@ -209,7 +238,16 @@
       if (!isRemote) for (const folder of orphans) {
         const key = `root:${folder}`;
         const orphanRoot = snapshot.orphanRoots[folder];
-        if (!Reflect.get(nextInputs, key)) Reflect.set(nextInputs, key, await inferFolder(`${orphanRoot}/${folder}`, folder));
+        if (!Reflect.get(nextInputs, key)) {
+          const isAudioOrphan = snapshot.orphanMediaTypes?.[folder] === 'audio';
+          Reflect.set(
+            nextInputs,
+            key,
+            isAudioOrphan
+              ? await inferAudioFolder(`${orphanRoot}/${folder}`, folder)
+              : await inferFolder(`${orphanRoot}/${folder}`, folder)
+          );
+        }
       }
       inputs = nextInputs;
       statusMsg = '';
@@ -229,6 +267,7 @@
         videoExts: VIDEO_EXTS,
         audioExts: AUDIO_EXTS,
         parseAudioFolderName,
+  inferAudioFolder,
         inferMetadata,
         inferFolder,
         parseLooseTvFilename,
@@ -320,103 +359,144 @@
     finally { loadingLookup = { ...loadingLookup, [key]: false }; }
   }
 
+  const pendingEnrichments = {};
   async function handleSelect(key, movie) {
     const cur = Reflect.get(inputs, key) || {};
 
     if (movie.media_type === 'audio') {
-      loadingLookup = { ...loadingLookup, [key]: true };
+      const next = { ...searchResults };
+      Reflect.deleteProperty(next, key);
+      searchResults = next;
+      inputs = {
+        ...inputs,
+        [key]: {
+          ...cur,
+          ...movie,
+          media_type: 'audio',
+          year: movie.year || cur.year || '',
+          quality: cur.quality || ''
+        }
+      };
       try {
-        const enriched = await fetchEnrichedRecord(movie);
+        const enriched = await fetchEnrichedRecord({ ...movie, trackCount: cur.trackCount || 0, edition: cur.edition || '', edition_year: cur.edition_year || '' });
         inputs = {
           ...inputs,
           [key]: {
-            ...cur,
+            ...Reflect.get(inputs, key),
             ...enriched,
             media_type: 'audio',
             year: enriched.year || cur.year || '',
             quality: cur.quality || ''
           }
         };
-        const next = { ...searchResults };
-        Reflect.deleteProperty(next, key);
-        searchResults = next;
       } catch (err) {
-        saveErrors = { ...saveErrors, [key]: `Record lookup failed: ${err}` };
-      } finally {
-        loadingLookup = { ...loadingLookup, [key]: false };
+        saveErrors = { ...saveErrors, [key]: `Tracklist lookup failed: ${err}` };
       }
       return;
     }
 
     if (movie.media_type === 'tv') {
       const seasonNum = Number(movie.season_number) || Number(cur.season_number) || 1;
-      loadingLookup = { ...loadingLookup, [key]: true };
-      try {
-        const seasonData = await fetchTvSeasonDetails(movie.id, seasonNum);
-        inputs = {
-          ...inputs,
-          [key]: {
-            ...cur,
-            ...movie,
-            media_type: 'tv',
-            tmdb_id: movie.id,
-            season_number: seasonNum,
-            title: movie.title,
-            year: seasonData.air_date
-              ? Number(seasonData.air_date.slice(0, 4))
-              : (movie.release_date ? Number(movie.release_date.slice(0, 4)) : cur.year || ''),
-            quality: cur.quality || '',
-            poster_url: seasonData.poster_url || movie.poster_url || '',
-            overview: seasonData.overview || movie.overview || '',
-            cast_list: seasonData.cast_list || '',
-            imdb_id: seasonData.imdb_id || '',
-            air_date: seasonData.air_date || '',
-            episodes: seasonData.episodes || []
+      const next = { ...searchResults };
+      Reflect.deleteProperty(next, key);
+      searchResults = next;
+      inputs = {
+        ...inputs,
+        [key]: {
+          ...cur,
+          ...movie,
+          media_type: 'tv',
+          tmdb_id: movie.id,
+          season_number: seasonNum,
+          title: movie.title,
+          year: movie.release_date ? Number(movie.release_date.slice(0, 4)) : (movie.year || cur.year || ''),
+          quality: cur.quality || ''
+        }
+      };
+      const tvTask = (async () => {
+        try {
+          const seasonData = await fetchTvSeasonDetails(movie.id, seasonNum);
+          const latest = Reflect.get(inputs, key) || {};
+          if (Number(latest.tmdb_id || latest.id) === Number(movie.id)) {
+            inputs = {
+              ...inputs,
+              [key]: {
+                ...latest,
+                year: seasonData.air_date
+                  ? Number(seasonData.air_date.slice(0, 4))
+                  : (latest.year || cur.year || ''),
+                quality: cur.quality || '',
+                poster_url: seasonData.poster_url || latest.poster_url || '',
+                overview: seasonData.overview || latest.overview || '',
+                cast_list: seasonData.cast_list || latest.cast_list || '',
+                imdb_id: seasonData.imdb_id || latest.imdb_id || '',
+                air_date: seasonData.air_date || latest.air_date || '',
+                episodes: seasonData.episodes || []
+              }
+            };
           }
-        };
-        const next = { ...searchResults };
-        Reflect.deleteProperty(next, key);
-        searchResults = next;
-      } catch (err) {
-        saveErrors = { ...saveErrors, [key]: `Season lookup failed: ${err}` };
-      } finally {
-        loadingLookup = { ...loadingLookup, [key]: false };
-      }
+        } catch (err) {
+          saveErrors = { ...saveErrors, [key]: `Season lookup failed: ${err}` };
+        } finally {
+          if (pendingEnrichments[key] === tvTask) delete pendingEnrichments[key];
+        }
+      })();
+      pendingEnrichments[key] = tvTask;
       return;
     }
 
-    let selectedMovie = movie;
-    if (movie.metadata_pending) {
-      loadingLookup = { ...loadingLookup, [key]: true };
-      try {
-        selectedMovie = { ...movie, ...await fetchEnrichedMovie(movie), metadata_pending: false };
-        const nextErrors = { ...saveErrors };
-        delete nextErrors[key];
-        saveErrors = nextErrors;
-      } catch (err) {
-        selectedMovie = { ...movie, metadata_pending: false };
-        saveErrors = { ...saveErrors, [key]: `Metadata enrichment failed: ${String(err?.message || err)}` };
-      } finally {
-        loadingLookup = { ...loadingLookup, [key]: false };
-      }
-    }
-
-    inputs = {
-      ...inputs,
-      [key]: {
-        ...selectedMovie,
-        year: selectedMovie.year || cur.year || '',
-        quality: cur.quality || ''
-      }
-    };
     const next = { ...searchResults };
     Reflect.deleteProperty(next, key);
     searchResults = next;
+    inputs = {
+      ...inputs,
+      [key]: {
+        ...movie,
+        year: movie.year || cur.year || '',
+        quality: cur.quality || ''
+      }
+    };
+
+    if (movie.metadata_pending) {
+      const movieTask = (async () => {
+        try {
+          const enriched = await fetchEnrichedMovie(movie);
+          const latest = Reflect.get(inputs, key) || {};
+          if (Number(latest.id) === Number(movie.id) && latest.title === movie.title) {
+            inputs = {
+              ...inputs,
+              [key]: {
+                ...latest,
+                ...enriched,
+                metadata_pending: false,
+                year: enriched.year || latest.year || cur.year || '',
+                quality: cur.quality || ''
+              }
+            };
+          }
+          const nextErrors = { ...saveErrors };
+          delete nextErrors[key];
+          saveErrors = nextErrors;
+        } catch (err) {
+          const latest = Reflect.get(inputs, key) || {};
+          if (Number(latest.id) === Number(movie.id)) {
+            inputs = { ...inputs, [key]: { ...latest, metadata_pending: false } };
+          }
+          saveErrors = { ...saveErrors, [key]: `Metadata enrichment failed: ${String(err?.message || err)}` };
+        } finally {
+          if (pendingEnrichments[key] === movieTask) delete pendingEnrichments[key];
+        }
+      })();
+      pendingEnrichments[key] = movieTask;
+    }
   }
 
   let saveErrors = {};
 
   async function handleSave(item) {
+    if (pendingEnrichments[item.key]) {
+      await pendingEnrichments[item.key].catch(() => {});
+    }
     const entry = Reflect.get(inputs, item.key);
     if (!entry?.title || !entry?.year) {
       saveErrors = { ...saveErrors, [item.key]: 'Enter both Title and Year.' };
@@ -463,6 +543,7 @@
     try {
       const existing = databaseEntries.find(e => e.folder_name === oldFolder);
       const isTv = movie.media_type === 'tv' || existing?.media_type === 'tv';
+      const isAudio = movie.media_type === 'audio' || existing?.media_type === 'audio';
       const updatedEntry = await updateExistingCatalogEntry(
         oldFolder,
         existing,
@@ -474,10 +555,10 @@
       Reflect.deleteProperty(next, oldFolder);
       searchResults = next;
       await runAudit();
-      if (!isTv && showStatus && ['failed', 'incomplete'].includes(updatedEntry?.imdb_lookup_status)) {
+      if (!isTv && !isAudio && showStatus && ['failed', 'incomplete'].includes(updatedEntry?.imdb_lookup_status)) {
         const lookupOutcome = updatedEntry.imdb_lookup_status === 'incomplete' ? 'was incomplete' : 'failed';
         statusMsg = `Metadata updated, but IMDb lookup ${lookupOutcome}: ${updatedEntry.imdb_lookup_error || 'lookup service unavailable.'}`;
-      } else if (!isTv && showStatus && !updatedEntry?.imdb_id) {
+      } else if (!isTv && !isAudio && showStatus && !updatedEntry?.imdb_id) {
         statusMsg = `Metadata updated, but no IMDb ID match was found for "${updatedEntry?.title || movie.title}".`;
       }
       return updatedEntry;
@@ -508,18 +589,20 @@
 
   let personReqId = 0;
 
-  async function openPersonPage(name, personId = null, titleHint = '', forceRefresh = false) {
+  async function openPersonPage(name, personId = null, titleHint = "", forceRefresh = false) {
+    const sourceRef = (titleHint && typeof titleHint === "object") ? titleHint : null;
+    const textHint = sourceRef ? (sourceRef.title || "") : String(titleHint || "");
     const cleanName = (name || '').trim();
     if (!cleanName && !personId) return;
 
     const reqId = ++personReqId;
-    const isSwitchingMatchPill = viewMode === 'person' && Boolean(personId) && Boolean(activePersonData?.queryName);
+    const isSwitchingMatchPill = viewMode === 'person' && Boolean(personId) && Boolean(activePersonData?.queryName) && cleanName.toLowerCase() === activePersonData.queryName.trim().toLowerCase();
     const searchTerm = isSwitchingMatchPill ? activePersonData.queryName : cleanName;
 
     if (viewMode !== 'person') {
       viewHistory = [...viewHistory, viewMode];
     }
-    activePersonData = { name: cleanName, queryName: searchTerm, directed: [], acted: [], tvShows: [], matches: [], isLocalSeed: true };
+    personStatusFilter = 'all'; watchFilter = 'all'; activePersonData = { name: cleanName, queryName: searchTerm, directed: [], acted: [], tvShows: [], records: [], matches: [], isLocalSeed: true };
     loadingPerson = true;
     statusMsg = '';
     viewMode = 'person';
@@ -531,26 +614,76 @@
         activePersonData = { ...localSeed, queryName: searchTerm };
         if (localSeed.hasCachedCredits && !forceRefresh) {
           loadingPerson = false;
+          fetchArtistDiscography(searchTerm, 250).then((remoteRecords) => {
+            if (reqId !== personReqId || !remoteRecords?.length) return;
+            const seenMbids = new Set(remoteRecords.map(x => String(x.mbid || '').toLowerCase()).filter(Boolean));
+            const seenTitles = new Set(remoteRecords.map(x => String(x.title || '').trim().toLowerCase()));
+            const extraLocal = (localSeed.records || []).filter(x => {
+              const m = String(x.mbid || '').toLowerCase();
+              const t = String(x.title || '').trim().toLowerCase();
+              return !(m && seenMbids.has(m)) && !seenTitles.has(t);
+            });
+            activePersonData = { ...activePersonData, records: [...extraLocal, ...remoteRecords] };
+          }).catch(() => {});
           return;
         }
       }
-      const data = await fetchPersonFilmography(searchTerm, personId, titleHint);
+      const mergeRecordsNow = (remoteList = [], localList = []) => {
+        const seenMbids = new Set(remoteList.map(x => String(x.mbid || '').toLowerCase()).filter(Boolean));
+        const seenTitles = new Set(remoteList.map(x => String(x.title || '').trim().toLowerCase()));
+        const extraLocal = localList.filter(x => {
+          const m = String(x.mbid || '').toLowerCase();
+          const t = String(x.title || '').trim().toLowerCase();
+          return !(m && seenMbids.has(m)) && !seenTitles.has(t);
+        });
+        return [...extraLocal, ...remoteList];
+      };
+      const discogPromise = fetchArtistDiscography(searchTerm, 250).then((remoteRecords) => {
+        if (reqId !== personReqId || !remoteRecords?.length) return [];
+        activePersonData = {
+          ...activePersonData,
+          records: mergeRecordsNow(remoteRecords, activePersonData?.records || localSeed?.records || [])
+        };
+        return remoteRecords;
+      }).catch(() => []);
+      const data = await fetchPersonFilmography(searchTerm, personId, textHint, sourceRef).catch((err) => ({ _tmdbErr: err }));
       if (reqId !== personReqId) return;
+      if (data?._tmdbErr) {
+        const fallbackDiscog = await discogPromise;
+        if (reqId !== personReqId) return;
+        if (!fallbackDiscog.length && !(localSeed?.directed?.length || localSeed?.acted?.length || localSeed?.tvShows?.length || localSeed?.records?.length)) {
+          throw data._tmdbErr;
+        }
+      }
+      const tmdbClean = data?._tmdbErr ? null : data;
+      const remoteRecords = [];
       const mergeList = (remoteList = [], localList = []) => {
         const seen = new Set(remoteList.map(x => Number(x.id) || String(x.title || '').toLowerCase()));
         const extraLocal = localList.filter(x => !seen.has(Number(x.id)) && !seen.has(String(x.title || '').toLowerCase()));
         return [...extraLocal, ...remoteList];
       };
+      const mergeRecords = (remoteList = [], localList = []) => {
+        const seenMbids = new Set(remoteList.map(x => String(x.mbid || '').toLowerCase()).filter(Boolean));
+        const seenTitles = new Set(remoteList.map(x => String(x.title || '').trim().toLowerCase()));
+        const extraLocal = localList.filter(x => {
+          const m = String(x.mbid || '').toLowerCase();
+          const t = String(x.title || '').trim().toLowerCase();
+          return !(m && seenMbids.has(m)) && !seenTitles.has(t);
+        });
+        return [...extraLocal, ...remoteList];
+      };
       activePersonData = {
         ...localSeed,
-        ...data,
-        directed: mergeList(data.directed, localSeed?.directed),
-        acted: mergeList(data.acted, localSeed?.acted),
-        tvShows: mergeList(data.tvShows, localSeed?.tvShows),
-        gender: data.gender || localSeed?.gender || 0,
-        birthday: data.birthday || localSeed?.birthday || '',
-        deathday: data.deathday || localSeed?.deathday || '',
-        place_of_birth: data.place_of_birth || localSeed?.place_of_birth || '',
+        ...(tmdbClean || {}),
+        name: tmdbClean?.name || localSeed?.name || cleanName,
+        directed: mergeList(tmdbClean?.directed || [], localSeed?.directed),
+        acted: mergeList(tmdbClean?.acted || [], localSeed?.acted),
+        tvShows: mergeList(tmdbClean?.tvShows || [], localSeed?.tvShows),
+        records: mergeRecords(remoteRecords, activePersonData?.records || localSeed?.records),
+        gender: tmdbClean?.gender || localSeed?.gender || 0,
+        birthday: tmdbClean?.birthday || localSeed?.birthday || '',
+        deathday: tmdbClean?.deathday || localSeed?.deathday || '',
+        place_of_birth: tmdbClean?.place_of_birth || localSeed?.place_of_birth || '',
         queryName: searchTerm,
         isLocalSeed: false
       };
@@ -692,7 +825,7 @@
     }
     watchFilter = 'all';
     catalogTypeFilter = 'all';
-    catalogCollectionFilter = collectionMode || ((nextRaw.startsWith('[') || /^year:/i.test(nextRaw) || /^\(\d{4}\)$/.test(nextRaw)) ? 'all' : 'collected');
+    catalogCollectionFilter = collectionMode || ((nextRaw.startsWith('[') || /^year:/i.test(nextRaw) || /^label:/i.test(nextRaw) || /^\(\d{4}\)$/.test(nextRaw)) ? 'all' : 'collected');
     activeMovie = null;
     activePersonData = null;
     viewMode = 'collection';
@@ -711,11 +844,46 @@
     return matchesCatalogQuery(item, catalogSearchFilter);
   });
 
-  $: listedCount = catalogCountPool.length;
-  $: unwatchedCount = catalogCountPool.filter(i => !i.watch_status || i.watch_status === '').length;
-  $: unfinishedCount = catalogCountPool.filter(i => i.watch_status === 'unfinished').length;
-  $: likedCount = catalogCountPool.filter(i => i.watch_status === 'liked').length;
-  $: hatedCount = catalogCountPool.filter(i => i.watch_status === 'disliked').length;
+  $: personTotalCount = (viewMode === 'person' && activePersonData)
+    ? (() => {
+        const seen = new Set();
+        for (const it of [...(activePersonData.directed || []), ...(activePersonData.acted || []), ...(activePersonData.tvShows || []), ...(activePersonData.records || [])]) {
+          seen.add(`${it.media_type || 'movie'}:${it.id || it.mbid || it.folder_name || it.title}`);
+        }
+        return seen.size;
+      })()
+    : null;
+  $: personCountPool = (viewMode === 'person' && activePersonData)
+    ? (() => {
+        const allItems = [
+          ...(activePersonData.directed || []),
+          ...(activePersonData.acted || []),
+          ...(activePersonData.tvShows || []),
+          ...(activePersonData.records || [])
+        ];
+        const matchedFolders = new Set();
+        for (const it of allItems) {
+          if (it.folder_name) { matchedFolders.add(it.folder_name); continue; }
+          const kind = it.media_type || 'movie';
+          const yr = it.year ? String(it.year) : (it.release_date ? it.release_date.slice(0, 4) : '');
+          for (const d of visibleEntries) {
+            if ((d.media_type || 'movie') !== kind) continue;
+            if ((it.mbid && d.mbid && it.mbid === d.mbid) ||
+                (it.id && Number(d.tmdb_id) === Number(it.id)) ||
+                (d.title?.toLowerCase() === it.title?.toLowerCase() && (!yr || String(d.year) === yr))) {
+              matchedFolders.add(d.folder_name);
+            }
+          }
+        }
+        return visibleEntries.filter(d => matchedFolders.has(d.folder_name));
+      })()
+    : null;
+  $: activeCountPool = personCountPool || catalogCountPool;
+  $: listedCount = activeCountPool.length;
+  $: unwatchedCount = activeCountPool.filter(i => !i.watch_status || i.watch_status === '').length;
+  $: unfinishedCount = activeCountPool.filter(i => i.watch_status === 'unfinished').length;
+  $: likedCount = activeCountPool.filter(i => i.watch_status === 'liked').length;
+  $: hatedCount = activeCountPool.filter(i => i.watch_status === 'disliked').length;
 
   function cycleWatchFilter() {
     const order = ['all', 'unseen', 'unfinished', 'liked', 'disliked'];
@@ -734,7 +902,7 @@
     try {
       const activityId = await updateMovieWatchStatus(folderName, nextStatus);
       const title = databaseEntries.find(e => e.folder_name === folderName)?.title || folderName;
-      offerUndo(activityId, `Updated watch status for "${title}".`);
+      offerUndo(activityId, `Watch status for "${title}": ${formatWatchStatusName(previousStatus)} → ${formatWatchStatusName(nextStatus)}`, folderName);
     } catch (err) {
       databaseEntries = databaseEntries.map(e =>
         e.folder_name === folderName ? { ...e, watch_status: previousStatus } : e
@@ -755,6 +923,7 @@
   });
 
   $: visibleEntries = adultFilteredEntries.filter(item => {
+    if (undoNotice?.folderName && item.folder_name === undoNotice.folderName) return true;
     const ws = item.watch_status || '';
     if (watchFilter === 'unseen' && ws !== '') return false;
     if (watchFilter === 'liked' && ws !== 'liked') return false;
@@ -885,6 +1054,8 @@
     {connStatus}
     {mountingDrive}
     {watchFilter}
+    {personTotalCount}
+    {personStatusFilter}
     {listedCount}
     {unwatchedCount}
     {unfinishedCount}
@@ -901,7 +1072,16 @@
     onSwitchAudit={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; viewMode = 'split'; }}
     onReturnCatalog={() => { viewHistory = []; activeMovie = null; activePersonData = null; showHelp = false; tempIncludeAdult = false; watchFilter = 'unseen'; catalogTypeFilter = 'all'; catalogCollectionFilter = 'collected'; catalogSearchFilter = ''; viewMode = 'collection'; }}
     onCatalogAuditToggle={handleCatalogAuditToggle}
-    onWatchFilter={(filter) => { tempIncludeAdult = false; watchFilter = filter; activeMovie = null; viewMode = 'collection'; }}
+    onWatchFilter={(filter) => {
+      tempIncludeAdult = false;
+      if (viewMode === 'person') {
+        if (filter === 'person_total') { personStatusFilter = 'all'; watchFilter = 'all'; }
+        else if (filter === 'all') { personStatusFilter = 'listed'; watchFilter = 'all'; }
+        else { watchFilter = filter; }
+        return;
+      }
+      watchFilter = filter; activeMovie = null; viewMode = 'collection';
+    }}
     onStatistics={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = activeAuditHealthFilter === 'stats' ? '' : 'stats'; }}
     onFileLibrary={() => { showBulkForm = false; showHelp = false; importQueue = []; activeAuditHealthFilter = ''; auditResetNonce += 1; }}
     onPickImport={pickImportFolder}
@@ -921,7 +1101,7 @@
   />
 
 
-  {#if undoNotice}
+  {#if undoNotice && !(viewMode === "collection" && undoNotice.folderName)}
     <div class="success-banner undo-status-banner" role="status">
       <span>{undoNotice.message}</span>
       {#if undoNotice.id}
@@ -966,7 +1146,7 @@
       allDatabaseEntries={databaseEntries}
       {diskFolders}
       {searchResults}
-      onSelectPerson={(name, id, force = false) => openPersonPage(name, id, '', force)}
+      onSelectPerson={(name, id, force = false) => openPersonPage(name, id, "", force)}
       onPersonClick={openPersonPage}
       onOpenMovie={openMoviePage}
       onWatchStatus={handleWatchStatusChange}
@@ -1015,7 +1195,7 @@
       movie={activeMovie}
       onDetailRefreshed={(updated) => {
         activeMovie = updated;
-        databaseEntries = databaseEntries.map(e => e.id === updated.id ? { ...e, detail_json: updated.detail_json, detail_synced_at: updated.detail_synced_at, episodes_json: updated.episodes_json || e.episodes_json } : e);
+        databaseEntries = databaseEntries.map(e => e.id === updated.id ? { ...e, overview: updated.overview ?? e.overview, countries: updated.countries ?? e.countries, runtime: updated.runtime ?? e.runtime, genres: updated.genres ?? e.genres, tmdb_keywords: updated.tmdb_keywords ?? e.tmdb_keywords, detail_json: updated.detail_json, detail_synced_at: updated.detail_synced_at, episodes_json: updated.episodes_json || e.episodes_json } : e);
       }}
       onDrive={Boolean(activeMovie.folder_name) && diskFolders.includes(activeMovie.folder_name)}
       onBack={goBack}
@@ -1064,6 +1244,7 @@
       {diskFolders}
       {searchResults}
       {watchFilter}
+      bind:statusFilter={personStatusFilter}
       onSelectPerson={(name, id, force = false) => openPersonPage(name, id, '', force)}
       onPersonClick={openPersonPage}
       onBack={goBack}
@@ -1075,17 +1256,25 @@
       onDelete={handleDelete}
       onSaveTags={handleSaveTags}
       onAddWanted={async (film, fallbackDirector = '') => {
-        const activityId = await saveWantedMovie({
-          ...film,
-          director: film.director || fallbackDirector
-        });
+        if ((film.media_type || 'movie') === 'audio') {
+          const activityId = await saveWantedRecord({ ...film, director: film.director || fallbackDirector });
+          await runAudit();
+          if (film.watch_status) {
+            const saved = databaseEntries.find(d => (d.media_type || 'movie') === 'audio' && ((film.mbid && d.mbid === film.mbid) || d.title?.toLowerCase() === film.title?.toLowerCase()));
+            if (saved) await updateMovieWatchStatus(saved.folder_name, film.watch_status);
+          }
+          offerUndo(activityId, `Added "${film.title}" to Wanted.`);
+          return;
+        }
+        const activityId = await saveWantedMovie({ ...film, director: film.director || fallbackDirector });
         await runAudit();
         offerUndo(activityId, `Added "${film.title}" to Wanted.`);
       }}
       onRemoveWanted={async (film) => {
+        const targetType = film.media_type || 'movie';
         const match = databaseEntries.find(
-          d => d.status === 'wanted' && (d.media_type || 'movie') === 'movie' &&
-            d.title?.toLowerCase() === film.title?.toLowerCase() && (!film.year || String(d.year) === String(film.year))
+          d => d.status === 'wanted' && (d.media_type || 'movie') === targetType &&
+            ((film.mbid && d.mbid === film.mbid) || (d.title?.toLowerCase() === film.title?.toLowerCase() && (!film.year || String(d.year) === String(film.year))))
         );
         if (match) await handleDelete(match.folder_name);
       }}
@@ -1098,6 +1287,9 @@
 
   {:else if viewMode === 'collection'}
     <CollectionView
+      {undoNotice}
+      {undoBusy}
+      onUndoActivity={handleUndoActivity}
       onProbeQuality={async (item) => {
         const res = await probeItemQuality(item);
         if (res?.folder_name && res.folder_name !== item.folder_name) {
@@ -1132,6 +1324,7 @@
       onFilterCatalog={(q, appendTag = false, collectionMode = null, includeAdult = false) => applyCatalogFilter(q, appendTag, collectionMode, includeAdult)}
       onLookupMore={(key, nextLimit) => handleLookup(key, '', '', '', '', nextLimit)}
       {orphans}
+      {orphanRoots}
       {databaseEntries}
       {diskFolders}
       {importQueue}

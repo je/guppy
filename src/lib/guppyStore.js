@@ -28,36 +28,50 @@ function getLanFetcher() {
   return window.fetch.bind(window);
 }
 
+async function fetchWithTimeout(url, ms = 1500) {
+  const fetcher = getLanFetcher();
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  try {
+    return await fetcher(url, { method: 'GET', ...(ctrl ? { signal: ctrl.signal } : {}) });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function hasHostDrive() {
+  for (const p of [GUPPY_CONFIG.hostJellyRoot, GUPPY_CONFIG.theMoviesRoot, GUPPY_CONFIG.recordsRoot, GUPPY_CONFIG.hostDriveRoot]) {
+    if (p && await tauriFs.exists(p).catch(() => false)) return true;
+  }
+  return false;
+}
+
 async function getRemoteServer() {
   if (resolvedRemoteServer !== null) return resolvedRemoteServer;
-
   if (typeof window !== 'undefined') {
     if (window.__GUPPY_FORCE_HOST__) { resolvedRemoteServer = ''; return ''; }
     if (!window.__TAURI_INTERNALS__) {
       resolvedRemoteServer = `${window.location.protocol}//${window.location.hostname}:${GUPPY_CONFIG.hostPort}`;
       return resolvedRemoteServer;
     }
-    const isHostMac = await tauriFs.exists(GUPPY_CONFIG.hostJellyRoot).catch(() => false);
+    const isHostMac = await hasHostDrive();
     if (!isHostMac) {
-      const fetcher = getLanFetcher();
+      try {
+        const localProbe = await fetchWithTimeout(`http://127.0.0.1:${GUPPY_CONFIG.hostPort}/health`, 600);
+        if (localProbe.ok) { resolvedRemoteServer = ''; return resolvedRemoteServer; }
+      } catch (_) {}
       const ipBase = GUPPY_CONFIG.serverUrl;
       const mdnsBase = `http://${GUPPY_CONFIG.hostMdns}:${GUPPY_CONFIG.hostPort}`;
-
       for (const lanBase of [ipBase, mdnsBase]) {
         try {
-          const probe = await fetcher(`${lanBase}/health`, { method: 'GET' });
-          if (probe.ok) {
-            resolvedRemoteServer = lanBase;
-            return resolvedRemoteServer;
-          }
+          const probe = await fetchWithTimeout(`${lanBase}/health`, 1500);
+          if (probe.ok) { resolvedRemoteServer = lanBase; return resolvedRemoteServer; }
         } catch (_) {}
       }
-
       resolvedRemoteServer = ipBase;
       return resolvedRemoteServer;
     }
   }
-
   resolvedRemoteServer = '';
   return resolvedRemoteServer;
 }
@@ -67,46 +81,24 @@ export async function getConnectionStatus() {
   const remote = await getRemoteServer();
   const isRemote = Boolean(remote);
   let serverOk = false;
-
   if (isRemote) {
-    try {
-      const fetcher = getLanFetcher();
-      const res = await fetcher(`${remote}/health`, { method: 'GET' });
-      serverOk = res.ok;
-    } catch (_) {
-      serverOk = false;
-    }
+    try { serverOk = (await fetchWithTimeout(`${remote}/health`, 1500)).ok; } catch (_) {}
   } else {
-    try {
-      const fetcher = getLanFetcher();
-      const localHealth = `${GUPPY_CONFIG.serverUrl}/health`;
-      const res = await fetcher(localHealth, { method: 'GET' });
-      serverOk = res.ok;
-    } catch (_) {
-      serverOk = false;
+    for (const url of [`http://127.0.0.1:${GUPPY_CONFIG.hostPort}/health`, `${GUPPY_CONFIG.serverUrl}/health`]) {
+      try { if ((await fetchWithTimeout(url, 1000)).ok) { serverOk = true; break; } } catch (_) {}
     }
   }
-
   let driveMounted = false;
   if (typeof window !== 'undefined' && !window.__TAURI_INTERNALS__) {
     driveMounted = serverOk;
   } else {
     try {
-      driveMounted =
-        (await tauriFs.exists(GUPPY_CONFIG.hostJellyRoot).catch(() => false)) ||
+      driveMounted = (await hasHostDrive()) ||
         (await tauriFs.exists(`${GUPPY_CONFIG.localShareMount}/the-movies`).catch(() => false)) ||
         (await tauriFs.exists(`${GUPPY_CONFIG.localShareMount}/tv-shows`).catch(() => false));
-    } catch (_) {
-      driveMounted = false;
-    }
+    } catch (_) {}
   }
-
-  return {
-    mode: isRemote ? 'remote' : 'host',
-    serverUrl: remote || GUPPY_CONFIG.serverUrl,
-    serverOk,
-    driveMounted
-  };
+  return { mode: isRemote ? 'remote' : 'host', serverUrl: remote || GUPPY_CONFIG.serverUrl, serverOk, driveMounted };
 }
 
 export async function isRemoteClient() {
@@ -472,6 +464,7 @@ export async function undoActivity(activityId) {
       `UPDATE wishlist_videos SET watch_status = ? WHERE folder_name = ?`,
       [payload.before, payload.folder_name]
     );
+    undoDetail = `${formatWatchLabel(payload.after)} → ${formatWatchLabel(payload.before)}`;
   } else if (payload.type === 'tags-clips') {
     const rows = await db.select(
       `SELECT tags, clips FROM wishlist_videos WHERE folder_name = ?`,
@@ -487,10 +480,12 @@ export async function undoActivity(activityId) {
     );
     const restoredRows = await db.select(`SELECT * FROM wishlist_videos WHERE folder_name = ?`, [payload.folder_name]);
     const restored = restoredRows.at(0);
+    undoDetail = 'Restored tags & clips';
     if (restored && restored.status !== 'wanted') {
       try {
         const targetRoot = getMediaRoot(restored);
-        const otherRoot = targetRoot === MEDIA_ROOT ? THE_MOVIES_ROOT : MEDIA_ROOT;
+        const nonAdultRoot = restored.media_type === 'tv' ? TV_ROOT : restored.media_type === 'audio' ? RECORDS_ROOT : THE_MOVIES_ROOT;
+        const otherRoot = targetRoot === MEDIA_ROOT ? nonAdultRoot : MEDIA_ROOT;
         const targetPath = `${targetRoot}/${restored.folder_name}`;
         const otherPath = `${otherRoot}/${restored.folder_name}`;
         if (await exists(otherPath).catch(() => false) && !(await exists(targetPath).catch(() => false))) {
@@ -512,6 +507,7 @@ export async function undoActivity(activityId) {
       throw new Error('The wanted title changed since it was added; refusing to delete the newer entry.');
     }
     await db.execute(`DELETE FROM wishlist_videos WHERE id = ?`, [payload.entry_id]);
+    undoDetail = 'Removed wanted entry';
   } else if (payload.type === 'replace-entry') {
     const rows = await db.select(
       `SELECT * FROM wishlist_videos WHERE id = ?`,
@@ -526,6 +522,7 @@ export async function undoActivity(activityId) {
       `UPDATE wishlist_videos SET ${assignments} WHERE id = ?`,
       [...libraryEntryColumns.map(column => payload.entry[column] ?? null), payload.entry_id]
     );
+    undoDetail = 'Reverted entry changes';
   } else if (payload.type === 'restore-entry') {
     const conflicts = await db.select(
       `SELECT id FROM wishlist_videos WHERE folder_name = ? OR id = ?`,
@@ -552,6 +549,7 @@ export async function undoActivity(activityId) {
     } else {
       await restoreLibraryEntry(db, payload.entry);
     }
+    undoDetail = 'Restored to catalog';
   } else {
     throw new Error('This activity type does not support undo.');
   }
@@ -1368,7 +1366,90 @@ export async function updateExistingTvSeason(oldFolderName, existing, movie, onD
   };
 }
 
+export async function updateExistingRecord(oldFolderName, existing, record, onDisk) {
+  const db = await initDb();
+  let prevTracks = [];
+  try { prevTracks = existing?.episodes_json ? JSON.parse(existing.episodes_json) : []; } catch (_) {}
+  const enriched = record?.mbid
+    ? await fetchEnrichedRecord({ ...record, trackCount: prevTracks.length }).catch(() => record)
+    : record;
+
+  let diskAudioFiles = [];
+  if (onDisk && existing?.status !== 'wanted') {
+    const entries = await readDir(`${getMediaRoot(existing)}/${oldFolderName}`).catch(() => []);
+    diskAudioFiles = entries
+      .filter(e => e?.isFile && !e.name.startsWith('.') && AUDIO_EXTS.some(ext => e.name.toLowerCase().endsWith(ext)))
+      .map(e => e.name)
+      .sort((a, b) => a.localeCompare(b));
+  }
+
+  const nextTracks = Array.isArray(enriched?.episodes) && enriched.episodes.length > 0
+    ? enriched.episodes.map((t, idx) => {
+        const trNum = Number(t.episode_number) || (idx + 1);
+        const diskMatch = diskAudioFiles.find(fn => {
+          const m = fn.replace(/^.*\//, '').match(/^(?:\d+-)?0*(\d+)[\s._-]/);
+          return m && Number(m[1]) === trNum;
+        }) || diskAudioFiles[idx] || '';
+        return {
+          ...t,
+          file_name: prevTracks[idx]?.file_name || t.file_name || diskMatch,
+          watch_status: prevTracks[idx]?.watch_status || t.watch_status || '',
+          tags: prevTracks[idx]?.tags || t.tags || '',
+          clips: prevTracks[idx]?.clips || t.clips || ''
+        };
+      })
+    : prevTracks;
+
+  const nextTitle = enriched?.title || existing?.title || '';
+  const nextYear = Number(enriched?.year) || Number(existing?.year) || 0;
+  const nextMbid = enriched?.mbid || existing?.mbid || '';
+  const nextPoster = enriched?.poster_url || existing?.poster_url || '';
+  const nextArtist = enriched?.director || existing?.director || '';
+  const nextOverview = enriched?.overview || '';
+  const nextRuntime = computeRecordRuntimeMinutes(nextTracks) || String(enriched?.runtime || existing?.runtime || '');
+  const nextLabel = enriched?.countries || existing?.countries || '';
+  const nextGenres = enriched?.genres || existing?.genres || '';
+  const nextKeywords = enriched?.tmdb_keywords || existing?.tmdb_keywords || '';
+  const nextDetailJson = enriched?.detail_json || existing?.detail_json || '';
+
+  const updateResult = await db.execute(
+    `UPDATE wishlist_videos SET title = ?, year = COALESCE(NULLIF(?,0),year), mbid = ?, poster_url = ?, director = ?, overview = ?, runtime = ?, countries = ?, genres = ?, tmdb_keywords = ?, detail_json = ?, episodes_json = ?, media_type = 'audio' WHERE folder_name = ?`,
+    [nextTitle, nextYear, nextMbid, nextPoster, nextArtist, nextOverview, nextRuntime, nextLabel, nextGenres, nextKeywords, nextDetailJson, JSON.stringify(nextTracks), oldFolderName]
+  );
+  const rowsAffected = updateResult?.changes ?? updateResult?.rowsAffected;
+  if (rowsAffected === 0) throw new Error(`Catalog entry "${oldFolderName}" was not updated.`);
+
+  await logActivity('Updated Metadata', nextTitle, nextMbid || '');
+
+  const updated = {
+    ...existing,
+    ...enriched,
+    media_type: 'audio',
+    folder_name: oldFolderName,
+    title: nextTitle,
+    year: nextYear,
+    mbid: nextMbid,
+    poster_url: nextPoster,
+    director: nextArtist,
+    overview: nextOverview,
+    runtime: nextRuntime,
+    countries: nextLabel,
+    genres: nextGenres,
+    tmdb_keywords: nextKeywords,
+    detail_json: nextDetailJson,
+    episodes_json: JSON.stringify(nextTracks)
+  };
+
+  if (existing?.status !== 'wanted' && onDisk) {
+    await writeJellyfinSidecars(`${getMediaRoot(existing)}/${oldFolderName}`, { ...updated, forceCover: true }).catch(() => {});
+  }
+
+  return updated;
+}
+
 export async function updateExistingCatalogEntry(oldFolderName, existing, movie, onDisk) {
+  const isAudio = movie.media_type === 'audio' || existing?.media_type === 'audio';
+  if (isAudio) return updateExistingRecord(oldFolderName, existing, movie, onDisk);
   const isTv = movie.media_type === 'tv' || existing?.media_type === 'tv';
   return isTv
     ? updateExistingTvSeason(oldFolderName, existing, movie, onDisk)
@@ -1379,9 +1460,11 @@ export async function enrichFilmBatch(list) {
   let localRows = [];
   try {
     const db = await initDb();
-    const mainRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, imdb_id_source, runtime, countries, genres, tags FROM wishlist_videos");
+    const mainRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, imdb_id_source, runtime, countries, genres, tags, tmdb_keywords FROM wishlist_videos");
     let uncatRows = [];
-    try { uncatRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, runtime, countries, genres, tmdb_keywords FROM uncataloged_titles"); } catch (_) {}
+    try { uncatRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, runtime, countries, genres, tags, tmdb_keywords FROM uncataloged_titles"); } catch (_) {
+      try { uncatRows = await db.select("SELECT tmdb_id, title, year, director, cast_list, imdb_id, runtime, countries, genres, tmdb_keywords FROM uncataloged_titles"); } catch (_) {}
+    }
     localRows = [...mainRows, ...uncatRows];
   } catch (_) {}
 
@@ -1394,6 +1477,7 @@ export async function enrichFilmBatch(list) {
   };
 
   const out = [];
+  const newlyEnriched = [];
   for (let i = 0; i < list.length; i += 6) {
     const batch = list.slice(i, i + 6);
     const enrichedBatch = await Promise.all(
@@ -1407,26 +1491,37 @@ export async function enrichFilmBatch(list) {
           imdb_id_source: item.imdb_id_source || local?.imdb_id_source || '',
           runtime: item.runtime || local?.runtime || '',
           countries: item.countries || local?.countries || '',
-          genres: item.genres || local?.genres || ''
+          genres: item.genres || local?.genres || '',
+          tags: item.tags || local?.tags || '',
+          tmdb_keywords: item.tmdb_keywords || local?.tmdb_keywords || ''
         };
-        if ((merged.director || merged.cast_list) && (merged.runtime || merged.countries || merged.genres) && merged.imdb_id) return merged;
+        if ((merged.director || merged.cast_list) && (merged.runtime || merged.countries || merged.genres) && merged.imdb_id && (merged.tmdb_keywords || merged.tags)) return merged;
         try {
-          const full = await fetchEnrichedMovie({
-            id: item.id,
-            title: item.title,
-            release_date: item.release_date,
-            poster_path: item.poster_path,
-            overview: item.overview
-          });
-          return {
+          const det = await fetchMovieDetails(item).catch(() => null);
+          const full = (det && (det.director || det.cast_list || det.runtime || det.genres || det.tmdb_keywords))
+            ? det
+            : await fetchEnrichedMovie({
+                id: item.id,
+                title: item.title,
+                release_date: item.release_date,
+                poster_path: item.poster_path,
+                overview: item.overview
+              });
+          const hydrated = {
             ...merged,
             director: full.director || merged.director,
             cast_list: full.cast_list || merged.cast_list,
             imdb_id: full.imdb_id || merged.imdb_id,
             imdb_id_source: full.imdb_id_source || merged.imdb_id_source,
+            runtime: full.runtime ? String(full.runtime) : merged.runtime,
+            countries: full.countries || merged.countries,
+            genres: full.genres || merged.genres,
+            tmdb_keywords: full.tmdb_keywords || merged.tmdb_keywords,
             imdb_lookup_status: full.imdb_lookup_status,
             imdb_lookup_error: full.imdb_lookup_error
           };
+          newlyEnriched.push(hydrated);
+          return hydrated;
         } catch (err) {
           return {
             ...merged,
@@ -1438,19 +1533,50 @@ export async function enrichFilmBatch(list) {
     );
     out.push(...enrichedBatch);
   }
+  if (newlyEnriched.length > 0) {
+    upsertUncatalogedTitles(newlyEnriched).catch(() => {});
+  }
   return out;
 }
 
-export async function fetchPersonFilmography(personName, selectedPersonId = null, explicitTitleHint = '') {
+export async function fetchPersonFilmography(personName, selectedPersonId = null, explicitTitleHint = '', sourceRef = null) {
   const host = ["api", "themoviedb", "org"].join(".");
   const parsedHint = (String(personName || '').match(/\(([^)]+)\)/)?.[1] || '').toLowerCase().trim();
   const titleHint = String(explicitTitleHint || parsedHint || '').toLowerCase().trim();
-  const fromKnownTitle = Boolean(selectedPersonId || titleHint);
+  const fromKnownTitle = Boolean(selectedPersonId || titleHint || (explicitTitleHint && typeof explicitTitleHint === "object") || sourceRef);
   const cleanName = String(personName || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleanName && !selectedPersonId) throw new Error("No person name provided.");
 
   let matches = [];
   let activePerson = null;
+  let resolvedId = Number(selectedPersonId) || null;
+  const refObj = (explicitTitleHint && typeof explicitTitleHint === "object") ? explicitTitleHint : sourceRef;
+
+  if (!resolvedId && refObj && cleanName) {
+    try {
+      let tmdbTitleId = Number(refObj.tmdbId) || null;
+      let mType = refObj.mediaType === "tv" ? "tv" : "movie";
+      if (!tmdbTitleId && refObj.ttId && /^tt\d+$/i.test(String(refObj.ttId).trim())) {
+        const findRes = await tauriFetch(`https://${host}/3/find/${String(refObj.ttId).trim()}?api_key=${TMDB_API_KEY}&external_source=imdb_id`, { method: "GET", headers: { "Accept": "application/json" } });
+        if (findRes.ok) {
+          const fd = await findRes.json();
+          if (fd.movie_results?.length) { tmdbTitleId = fd.movie_results[0].id; mType = "movie"; }
+          else if (fd.tv_results?.length) { tmdbTitleId = fd.tv_results[0].id; mType = "tv"; }
+        }
+      }
+      if (tmdbTitleId) {
+        const crRes = await tauriFetch(`https://${host}/3/${mType}/${tmdbTitleId}/credits?api_key=${TMDB_API_KEY}`, { method: "GET", headers: { "Accept": "application/json" } });
+        if (crRes.ok) {
+          const cr = await crRes.json();
+          const allPeople = [...(cr.cast || []), ...(cr.crew || [])];
+          const hit = allPeople.find(p => String(p.name || "").trim().toLowerCase() === cleanName.toLowerCase())
+            || allPeople.find(p => String(p.name || "").toLowerCase().includes(cleanName.toLowerCase()));
+          if (hit?.id) resolvedId = Number(hit.id);
+        }
+      }
+    } catch (_) {}
+  }
+  if (resolvedId) selectedPersonId = resolvedId;
 
   if (cleanName) {
     const fetchPage = async (page) => {
@@ -1513,13 +1639,28 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
     activePerson = { id: selectedPersonId, name: '', knownFor: '' };
   }
 
-  if (!activePerson) return { name: cleanName, knownFor: '', matches: [], directed: [], acted: [], tvShows: [] };
+  if (!activePerson) return { name: cleanName, knownFor: "", matches: [], directed: [], acted: [], tvShows: [] };
+  if (fromKnownTitle) {
+    matches = [];
+  } else {
+    const namedWithTitle = new Set(matches.filter(m => m.knownTitle).map(m => m.name.toLowerCase()));
+    matches = matches.filter(m => m.knownTitle || !namedWithTitle.has(m.name.toLowerCase()));
+  }
 
   const creditsUrl = new URL(`https://${host}/3/person/${activePerson.id}/combined_credits`);
   creditsUrl.searchParams.set("api_key", TMDB_API_KEY);
-
-  const cRes = await tauriFetch(creditsUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+  const mcUrl = new URL(`https://${host}/3/person/${activePerson.id}/movie_credits`);
+  mcUrl.searchParams.set("api_key", TMDB_API_KEY);
+  const [cRes, mcRes] = await Promise.all([
+    tauriFetch(creditsUrl.toString(), { method: "GET", headers: { "Accept": "application/json" } }),
+    tauriFetch(mcUrl.toString(), { method: "GET", headers: { "Accept": "application/json" } }).catch(() => null)
+  ]);
   const cData = await cRes.json();
+  if (mcRes && mcRes.ok) {
+    const mcData = await mcRes.json();
+    cData.cast = [...(cData.cast || []), ...(mcData.cast || []).map(x => ({ ...x, media_type: "movie" }))];
+    cData.crew = [...(cData.crew || []), ...(mcData.crew || []).map(x => ({ ...x, media_type: "movie" }))];
+  }
 
   const posterBase = ["https:/", "image.tmdb.org", "t", "p", "w185"].join("/");
   const formatMovieCredit = (m, roleLabel = '') => ({
@@ -1547,11 +1688,11 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
     .sort((a, b) => b.release_date.localeCompare(a.release_date));
 
   const [enrichedDirHead, enrichedActHead] = await Promise.all([
-    enrichFilmBatch(rawDirected.slice(0, 60)).catch(() => rawDirected.slice(0, 60)),
-    enrichFilmBatch(rawActed.slice(0, 60)).catch(() => rawActed.slice(0, 60))
+    enrichFilmBatch(rawDirected.slice(0, 160)).catch(() => rawDirected.slice(0, 160)),
+    enrichFilmBatch(rawActed.slice(0, 160)).catch(() => rawActed.slice(0, 160))
   ]);
-  const directed = [...enrichedDirHead, ...rawDirected.slice(60)];
-  const acted = [...enrichedActHead, ...rawActed.slice(60)];
+  const directed = [...enrichedDirHead, ...rawDirected.slice(160)];
+  const acted = [...enrichedActHead, ...rawActed.slice(160)];
 
   const tvMap = new Map();
   for (const item of [...(cData.cast || []), ...(cData.crew || [])]) {
@@ -1580,10 +1721,26 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
     .sort((a, b) => String(b.release_date || b.year || '0000').localeCompare(String(a.release_date || a.year || '0000')))
     .slice(0, 60);
 
+  let tvCreditIdsByShow = new Map();
+  try {
+    const tvcUrl = new URL(`https://${host}/3/person/${activePerson.id}/tv_credits`);
+    tvcUrl.searchParams.set("api_key", TMDB_API_KEY);
+    const tvcRes = await tauriFetch(tvcUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+    if (tvcRes.ok) {
+      const tvcData = await tvcRes.json();
+      for (const c of [...(tvcData.cast || []), ...(tvcData.crew || [])]) {
+        if (!c?.id || !c?.credit_id) continue;
+        if (!tvCreditIdsByShow.has(c.id)) tvCreditIdsByShow.set(c.id, []);
+        tvCreditIdsByShow.get(c.id).push({ credit_id: c.credit_id, role: c.character || c.job || '' });
+      }
+    }
+  } catch (_) {}
+
   const tvShows = await Promise.all(
     rawTvList.map(async (show, idx) => {
-      if (idx >= 8) return { ...show, seasons: Array.of(1) };
+      if (idx >= 30) return { ...show, seasons: Array.of(1), matched_episodes: [] };
       let seasons = Array.of(1);
+      let matched_episodes = [];
       try {
         const dUrl = new URL(`https://${host}/3/tv/${show.id}`);
         dUrl.searchParams.set("api_key", TMDB_API_KEY);
@@ -1593,8 +1750,75 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
           .filter(s => Number(s.season_number) > 0)
           .map(s => Number(s.season_number));
         if (valid.length > 0) seasons = valid;
+
+        const creditRefs = tvCreditIdsByShow.get(show.id) || [];
+        if (creditRefs.length > 0) {
+          const epMap = new Map();
+          await Promise.all(creditRefs.slice(0, 4).map(async (ref) => {
+            try {
+              const crUrl = new URL(`https://${host}/3/credit/${ref.credit_id}`);
+              crUrl.searchParams.set("api_key", TMDB_API_KEY);
+              const crRes = await tauriFetch(crUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+              if (!crRes.ok) return;
+              const crData = await crRes.json();
+              const roleLabel = crData?.media?.character || ref.role || show.role || '';
+              for (const ep of (crData?.media?.episodes || [])) {
+                const sNum = Number(ep.season_number) || 0;
+                const eNum = Number(ep.episode_number) || 0;
+                if (sNum <= 0 || eNum <= 0) continue;
+                const key = `${sNum}-${eNum}`;
+                if (!epMap.has(key)) {
+                  epMap.set(key, {
+                    season_number: sNum,
+                    episode_number: eNum,
+                    name: ep.name || '',
+                    air_date: ep.air_date || '',
+                    role: roleLabel
+                  });
+                }
+              }
+            } catch (_) {}
+          }));
+          matched_episodes = [...epMap.values()].sort((a, b) => (a.season_number - b.season_number) || (a.episode_number - b.episode_number));
+        }
+
+        const targetPid = Number(activePerson.id);
+        const epCount = Number(show.episode_count) || 0;
+        if (matched_episodes.length === 0 && targetPid > 0 && epCount > 0 && epCount <= 12 && seasons.length <= 12) {
+          const seasonResults = await Promise.all(
+            seasons.map(async (sNum) => {
+              try {
+                const sUrl = new URL(`https://${host}/3/tv/${show.id}/season/${sNum}`);
+                sUrl.searchParams.set("api_key", TMDB_API_KEY);
+                const sRes = await tauriFetch(sUrl.toString(), { method: 'GET', headers: { 'Accept': 'application/json' } });
+                if (!sRes.ok) return [];
+                const sData = await sRes.json();
+                const hits = [];
+                for (const ep of (sData.episodes || [])) {
+                  const gHit = (ep.guest_stars || []).find(g => Number(g.id) === targetPid);
+                  const cHit = (ep.crew || []).find(c => Number(c.id) === targetPid);
+                  const rHit = (ep.cast || []).find(c => Number(c.id) === targetPid);
+                  const matched = gHit || cHit || rHit;
+                  if (matched) {
+                    hits.push({
+                      season_number: Number(sNum),
+                      episode_number: Number(ep.episode_number) || 0,
+                      name: ep.name || '',
+                      air_date: ep.air_date || '',
+                      role: matched.character || matched.job || show.role || ''
+                    });
+                  }
+                }
+                return hits;
+              } catch (_) {
+                return [];
+              }
+            })
+          );
+          matched_episodes = seasonResults.flat().sort((a, b) => (a.season_number - b.season_number) || (a.episode_number - b.episode_number));
+        }
       } catch (_) {}
-      return { ...show, seasons };
+      return { ...show, seasons, matched_episodes };
     })
   );
 
@@ -1622,15 +1846,16 @@ export async function fetchPersonFilmography(personName, selectedPersonId = null
   } catch (_) {}
 
   upsertUncatalogedTitles([...directed, ...acted, ...tvShows]).catch(() => {});
+  const hydratedCredits = await mergeCachedUncatalogedMeta(null, { directed, acted, tvShows });
   return {
     id: activePerson.id,
     name: activePerson.name,
     knownFor: activePerson.knownFor,
     ...bio,
     matches: fromKnownTitle ? [] : matches,
-    directed,
-    acted,
-    tvShows
+    directed: hydratedCredits.directed,
+    acted: hydratedCredits.acted,
+    tvShows: hydratedCredits.tvShows
   };
 }
 
@@ -1897,6 +2122,19 @@ export async function updateMovieTagsAndClips(folderName, tags, clips) {
   return activityId;
 }
 
+export function getCachedRecordCoverUrl(item) {
+  try {
+    if (!item || item.media_type !== 'audio' || !item.folder_name || item.status === 'wanted') return '';
+    const fullPath = `${RECORDS_ROOT}/${item.folder_name}/cover.jpg`;
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__ && typeof convertFileSrc === 'function') {
+      return convertFileSrc(fullPath);
+    }
+    return `${GUPPY_CONFIG.serverUrl}/stream?path=${encodeURIComponent(fullPath)}`;
+  } catch (_) {
+    return '';
+  }
+}
+
 export async function writeJellyfinSidecars(folderPath, entry) {
   const esc = (s) => String(s || '')
     .replace(/&/g, '&amp;')
@@ -1919,6 +2157,7 @@ export async function writeJellyfinSidecars(folderPath, entry) {
         `  <title>${esc(entry.title)}</title>`,
         entry.year ? `  <year>${esc(entry.year)}</year>` : '',
         entry.overview ? `  <review>${esc(entry.overview)}</review>` : '',
+        entry.countries ? `  <label>${esc(entry.countries)}</label>` : '',
         entry.mbid ? `  <musicbrainzreleasegroupid>${esc(entry.mbid)}</musicbrainzreleasegroupid>` : '',
         ...directors.map(a => `  <artist>${esc(a)}</artist>`),
         ...directors.map(a => `  <albumartist>${esc(a)}</albumartist>`),
@@ -1942,7 +2181,9 @@ export async function writeJellyfinSidecars(folderPath, entry) {
 
   await writeTextFile(`${folderPath}/${isAudio ? 'album.nfo' : 'movie.nfo'}`, nfoXml);
 
-  if (entry.poster_url) {
+  const coverFileName = isAudio ? 'cover.jpg' : 'poster.jpg';
+  const coverExists = !entry.forceCover && await exists(`${folderPath}/${coverFileName}`).catch(() => false);
+  if (entry.poster_url && !coverExists) {
     const imgRes = await tauriFetch(entry.poster_url, {
       method: 'GET',
       headers: { 'User-Agent': 'GuppyMediaCatalog/1.0' }
@@ -1951,7 +2192,7 @@ export async function writeJellyfinSidecars(folderPath, entry) {
       throw new Error(`Poster HTTP ${imgRes.status} for ${entry.poster_url}`);
     }
     const bytes = new Uint8Array(await imgRes.arrayBuffer());
-    await writeFile(`${folderPath}/${isAudio ? 'cover.jpg' : 'poster.jpg'}`, bytes);
+    await writeFile(`${folderPath}/${coverFileName}`, bytes);
   }
 }
 
@@ -2119,7 +2360,7 @@ export async function fetchMovieDetails(movie) {
 
   const host = ["api", "themoviedb", "org"].join(".");
   const res = await tauriFetch(
-    `https://${host}/3/${kind}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,release_dates,alternative_titles,content_ratings,alternative_titles`,
+    `https://${host}/3/${kind}/${id}?api_key=${TMDB_API_KEY}&append_to_response=credits,release_dates,alternative_titles,content_ratings,keywords`,
     { method: 'GET', headers: { 'Accept': 'application/json' } }
   );
   if (!res.ok) return null;
@@ -2166,6 +2407,9 @@ export async function fetchMovieDetails(movie) {
     fullCrew,
     languages: d.original_language || '',
     genres: (d.genres || []).map(g => g.name).join(', '),
+    tmdb_keywords: (d.keywords?.keywords || d.keywords?.results || []).map(k => k.name).filter(Boolean).join(', '),
+    cast_list: cast.slice(0, 12).map(c => c.name).filter(Boolean).join(', '),
+    imdb_id: d.imdb_id || '',
     studios: (isTv ? (d.networks || d.production_companies || []) : (d.production_companies || [])).map(c => c.name).slice(0, 3)
   };
   if (isTv) {
@@ -2435,7 +2679,7 @@ export async function updateMovieWatchStatus(folderName, watchStatus) {
 
 export async function searchUniversal(query) {
   const rawQ = (query || '').trim();
-  if (!rawQ) return { queryName: '', people: [], movies: [], tvShows: [] };
+  if (!rawQ) return { queryName: '', people: [], movies: [], tvShows: [], records: [] };
   const host = 'api.themoviedb.org';
   const imgBase = ["https:/", "image.tmdb.org", "t", "p", "w300"].join("/");
   const fetchJson = async (a, b) => {
@@ -2617,7 +2861,7 @@ export async function searchUniversal(query) {
   );
 
   console.log('[Guppy Search] 6. Returning results:', { people: people.length, movies: movies.length, tvShows: tvShows.length });
-  return { queryName: q, people, movies, tvShows };
+  return { queryName: q, people, movies, tvShows, records: [] };
 }
 
 export async function searchTmdbTv(title, year = '', { includeSeasonDetails = true } = {}) {
@@ -4071,6 +4315,7 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
   const directed = [];
   const acted = [];
   const tvShows = [];
+  const records = [];
   const seenIds = new Set();
 
   for (const item of (entries || [])) {
@@ -4110,7 +4355,9 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
       id: item.tmdb_id || item.id,
       release_date: item.year ? `${item.year}-01-01` : ''
     };
-    if ((item.media_type || 'movie') === 'tv') {
+    if ((item.media_type || 'movie') === 'audio') {
+      records.push(cardObj);
+    } else if ((item.media_type || 'movie') === 'tv') {
       tvShows.push(cardObj);
     } else if (isDir) {
       directed.push(cardObj);
@@ -4123,6 +4370,7 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
   sortNewestFirst(directed);
   sortNewestFirst(acted);
   sortNewestFirst(tvShows);
+  sortNewestFirst(records);
   let cachedCredits = null;
   try { cachedCredits = personRow?.credits_json ? JSON.parse(personRow.credits_json) : null; } catch (_) {}
   const mergeCached = (remoteList = [], localList = []) => {
@@ -4130,6 +4378,12 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
     const extraLocal = localList.filter(x => !seen.has(Number(x.id)) && !seen.has(String(x.title || '').toLowerCase()));
     return [...extraLocal, ...remoteList];
   };
+  const mergedRaw = {
+    directed: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.directed || [], directed) : directed).filter(x => (x.media_type || 'movie') !== 'audio'),
+    acted: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.acted || [], acted) : acted).filter(x => (x.media_type || 'movie') !== 'audio'),
+    tvShows: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.tvShows || [], tvShows) : tvShows)
+  };
+  const hydratedLocal = await mergeCachedUncatalogedMeta(db, mergedRaw);
   return {
     id: personRow?.person_id || personId || null,
     name: personRow?.name || cleanName,
@@ -4137,13 +4391,58 @@ export async function buildLocalPersonFilmography(name, personId = null, entries
     birthday: personRow?.birthday || '',
     deathday: personRow?.deathday || '',
     place_of_birth: personRow?.place_of_birth || '',
-    directed: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.directed || [], directed) : directed),
-    acted: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.acted || [], acted) : acted),
-    tvShows: sortNewestFirst(cachedCredits ? mergeCached(cachedCredits.tvShows || [], tvShows) : tvShows),
+    directed: hydratedLocal.directed,
+    acted: hydratedLocal.acted,
+    tvShows: hydratedLocal.tvShows,
+    records,
     matches: cachedCredits?.matches || [],
     hasCachedCredits: Boolean(cachedCredits),
     isLocalSeed: !cachedCredits
   };
+}
+
+async function mergeCachedUncatalogedMeta(db, lists) {
+  try {
+    const activeDb = db || await initDb();
+    const rows = await activeDb.select(
+      "SELECT tmdb_id, media_type, director, cast_list, imdb_id, runtime, countries, genres, tmdb_keywords, overview, poster_url FROM uncataloged_titles"
+    ).catch(() => []);
+    if (!Array.isArray(rows) || rows.length === 0) return lists;
+    const byKey = new Map();
+    for (const r of rows) {
+      const tid = Number(r.tmdb_id);
+      if (!tid) continue;
+      const mtype = (r.media_type || "movie") === "tv" ? "tv" : "movie";
+      byKey.set(`${mtype}:${tid}`, r);
+      if (!byKey.has(`any:${tid}`)) byKey.set(`any:${tid}`, r);
+    }
+    const hydrateList = (arr = []) => arr.map(item => {
+      const tid = Number(item?.tmdb_id || item?.id);
+      if (!tid) return item;
+      const mtype = (item?.media_type || "movie") === "tv" ? "tv" : "movie";
+      const cached = byKey.get(`${mtype}:${tid}`) || byKey.get(`any:${tid}`);
+      if (!cached) return item;
+      return {
+        ...item,
+        director: item.director || cached.director || "",
+        cast_list: item.cast_list || cached.cast_list || "",
+        imdb_id: item.imdb_id || cached.imdb_id || "",
+        runtime: item.runtime || cached.runtime || "",
+        countries: item.countries || cached.countries || "",
+        genres: item.genres || cached.genres || "",
+        tmdb_keywords: item.tmdb_keywords || cached.tmdb_keywords || "",
+        overview: item.overview || cached.overview || "",
+        poster_url: item.poster_url || cached.poster_url || ""
+      };
+    });
+    return {
+      directed: hydrateList(lists.directed),
+      acted: hydrateList(lists.acted),
+      tvShows: hydrateList(lists.tvShows)
+    };
+  } catch (_) {
+    return lists;
+  }
 }
 
 export async function upsertUncatalogedTitles(items = []) {
@@ -4224,11 +4523,19 @@ export function matchesCatalogQuery(item, qText) {
   let remaining = String(qText || '').toLowerCase().trim();
   if (!remaining) return true;
 
-  // 0. Exact person tokens: dir:"Name" / cast:"Name"
+  // 0. Exact person & record label tokens: dir:"Name" / cast:"Name" / label:"Name"
   let exactDir = null;
   let exactCast = null;
+  let exactLabel = null;
   remaining = remaining.replace(/\bdir:"([^"]+)"/gi, (_, name) => { exactDir = name.trim().toLowerCase(); return ' '; });
   remaining = remaining.replace(/\bcast:"([^"]+)"/gi, (_, name) => { exactCast = name.trim().toLowerCase(); return ' '; });
+  remaining = remaining.replace(/\blabel:"([^"]+)"/gi, (_, name) => { exactLabel = name.trim().toLowerCase(); return ' '; });
+
+  if (exactLabel) {
+    if (item.media_type !== 'audio') return false;
+    const labelSet = new Set(String(item.countries || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+    if (!labelSet.has(exactLabel)) return false;
+  }
 
   if (exactDir) {
     const dirSet = new Set(String(item.director || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
@@ -4313,7 +4620,7 @@ export function matchesCatalogQuery(item, qText) {
   const textQuery = remaining.replace(/\s+/g, ' ').trim();
   if (!textQuery) return true;
 
-  const hasStructuredConstraint = Boolean(exactDir || exactCast) || requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
+  const hasStructuredConstraint = Boolean(exactDir || exactCast || exactLabel) || requiredTags.length > 0 || (yearMin !== null && yearMax !== null);
   if (hasStructuredConstraint) {
     let altText = '';
     if (item.detail_json && item.detail_json.includes('altTitles')) {
@@ -4323,17 +4630,24 @@ export function matchesCatalogQuery(item, qText) {
   }
 
   let epGuestText = '';
-  if (item.episodes_json && item.episodes_json.includes('guest_stars')) {
+  let trackNamesText = '';
+  if (item.episodes_json) {
     try {
       const eps = JSON.parse(item.episodes_json);
-      epGuestText = eps.flatMap(ep => (ep.guest_stars || []).map(g => g.name)).join(', ');
+      if (item.media_type === 'audio') {
+        trackNamesText = eps.map(t => t.name).filter(Boolean).join(', ');
+      } else if (item.episodes_json.includes('guest_stars')) {
+        epGuestText = eps.flatMap(ep => (ep.guest_stars || []).map(g => g.name)).join(', ');
+      }
     } catch (_) {}
   }
   return [
     item.title,
     item.director,
     item.cast_list,
-    epGuestText
+    item.media_type === 'audio' ? item.countries : '',
+    epGuestText,
+    trackNamesText
   ].some(v => fuzzyTextIncludes(v, textQuery));
 }
 
@@ -4352,35 +4666,94 @@ export function inferAudioQuality(audioFiles = []) {
   return '';
 }
 
+export function fixMojibake(text) {
+  return String(text || '')
+    .replace(/\u00C2([\u0080-\u00BF\u2018-\u201F\u2013\u2014\u2026])/g, '$1')
+    .replace(/\u00E2\u0080\u0099/g, '\u2019')
+    .replace(/\u00E2\u0080\u0098/g, '\u2018')
+    .replace(/\u00E2\u0080\u009C/g, '\u201C')
+    .replace(/\u00E2\u0080\u009D/g, '\u201D')
+    .replace(/\u00E2\u0080\u0093/g, '\u2013')
+    .replace(/\u00E2\u0080\u0094/g, '\u2014')
+    .replace(/['\u2019]['\u2019]+/g, '\u2019');
+}
+
+function stripDecorativeSymbols(text) {
+  return fixMojibake(text)
+    .replace(/[\p{Extended_Pictographic}\p{So}\uFE0E\uFE0F]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function parseAudioFolderName(folderName, audioFiles = []) {
   let raw = String(folderName || '').trim();
   const mbidMatch = raw.match(/\[mbid-([0-9a-f-]{36})\]/i);
   const mbid = mbidMatch ? mbidMatch.at(1).toLowerCase() : '';
   let quality = '';
+  let bracketArtist = '';
+  const editionNotes = [];
   for (const m of raw.matchAll(/\[([^\]]+)\]/g)) {
     const inner = m.at(1).trim();
-    if (!/^mbid-/i.test(inner) && /\b(flac|alac|wav|aiff|mp3|320|v0|v2|aac|ogg|opus|24-?bit|16-?bit|cd|vinyl|web)\b/i.test(inner)) {
-      quality = inner; break;
+    if (/^mbid-/i.test(inner)) continue;
+    if (/\b(flac|alac|wav|aiff|mp3|320|v0|v2|aac|ogg|opus|24-?bit|16-?bit)\b/i.test(inner)) {
+      if (!quality) quality = inner;
+    } else if (/\b(remaster|deluxe|anniversary|expanded|edition|remix|bonus|mono|stereo|reissue|special|collector|box\s*set)\b/i.test(inner)) {
+      editionNotes.push(inner);
+    } else if (!bracketArtist) {
+      bracketArtist = inner;
+    }
+  }
+  let cleaned = raw.replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!quality) {
+    const inlineQ = cleaned.match(/\b(mp3\s*320\s*kbps|320\s*kbps|mp3\s*v0|flac|alac|wav|aiff|opus|ogg|aac)\b/i);
+    if (inlineQ) {
+      quality = inlineQ.at(1).replace(/\s+/g, ' ').trim();
+      cleaned = cleaned.replace(inlineQ.at(0), ' ').replace(/\s+/g, ' ').trim();
     }
   }
   if (!quality) quality = inferAudioQuality(audioFiles);
-  let cleaned = raw.replace(/\[[^\]]*\]/g, '').trim();
+  let editionYear = '';
+  cleaned = cleaned.replace(/\(\s*((?:19|20)\d{2})\s+(remaster(?:ed)?|remix|reissue|edition|deluxe|anniversary|expanded)[^)]*\)/gi, (_, y, kind) => {
+    editionYear = y;
+    editionNotes.push(`${y} ${kind}`.trim());
+    return ' ';
+  }).replace(/\s+/g, ' ').trim();
+  cleaned = cleaned.replace(/\(\s*(remaster(?:ed)?|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|anniversary(?:\s+edition)?|bonus\s+tracks?|reissue|mono|stereo)\s*\)/gi, (_, note) => {
+    editionNotes.push(note.trim());
+    return ' ';
+  }).replace(/\s+/g, ' ').trim();
+
   let year = '', artist = '', title = cleaned;
   const canonical = cleaned.match(/^((?:19|20)\d{2})\s+-\s+(.+?)\s+-\s+(.+)$/);
   if (canonical) {
     year = canonical.at(1); artist = canonical.at(2).trim(); title = canonical.at(3).trim();
   } else {
-    const ayt = cleaned.match(/^(.+?)\s+-\s+\(?((?:19|20)\d{2})\)?\s*(?:-\s*)?(.+)$/);
-    if (ayt) { artist = ayt.at(1).trim(); year = ayt.at(2); title = ayt.at(3).trim(); }
-    else {
-      const yp = cleaned.match(/\(\s*((?:19|20)\d{2})\s*\)/);
-      if (yp) { year = yp.at(1); cleaned = cleaned.replace(/\(\s*(?:19|20)\d{2}\s*\)/, '').trim(); }
-      const parts = cleaned.split(/\s+-\s+/);
-      if (parts.length >= 2) { artist = parts.at(0).trim(); title = parts.slice(1).join(' - ').trim(); }
-      else { title = cleaned; }
+    const leadYear = cleaned.match(/^\(\s*((?:19|20)\d{2})\s*\)\s*(.+?)\s+-\s+(.+)$/);
+    if (leadYear) {
+      year = leadYear.at(1); artist = leadYear.at(2).trim(); title = leadYear.at(3).trim();
+    } else {
+      const ayt = cleaned.match(/^(.+?)\s+-\s+\(?((?:19|20)\d{2})\)?\s*(?:-\s*)?(.+)$/);
+      if (ayt) { artist = ayt.at(1).trim(); year = ayt.at(2); title = ayt.at(3).trim(); }
+      else {
+        const yp = cleaned.match(/\(\s*((?:19|20)\d{2})\s*\)/);
+        if (yp) { year = yp.at(1); cleaned = cleaned.replace(/\(\s*(?:19|20)\d{2}\s*\)/, '').trim(); }
+        const parts = cleaned.split(/\s+-\s+/);
+        if (parts.length >= 2) { artist = parts.at(0).trim(); title = parts.slice(1).join(' - ').trim(); }
+        else { title = cleaned; }
+      }
     }
   }
-  return { title: title || folderName, year, director: artist, quality, mbid, media_type: 'audio' };
+  return {
+    title: title || folderName,
+    year,
+    edition_year: editionYear || year,
+    edition: [...new Set(editionNotes)].join(', '),
+    trackCount: Array.isArray(audioFiles) ? audioFiles.length : 0,
+    director: artist || bracketArtist,
+    quality,
+    mbid,
+    media_type: 'audio'
+  };
 }
 
 export function buildRecordFolderName({ year = '', artist = '', title = '', quality = '', mbid = '' }) {
@@ -4389,101 +4762,485 @@ export function buildRecordFolderName({ year = '', artist = '', title = '', qual
   return `${head}${safe(quality) ? ` [${safe(quality)}]` : ''}${safe(mbid) ? ` [mbid-${safe(mbid).toLowerCase()}]` : ''}`;
 }
 
+let mbQueue = Promise.resolve();
 let lastMbRequestAt = 0;
-async function mbFetchJson(url) {
-  const wait = Math.max(0, 1050 - (Date.now() - lastMbRequestAt));
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  lastMbRequestAt = Date.now();
-  const res = await tauriFetch(url, { method: 'GET', headers: { Accept: 'application/json', 'User-Agent': 'GuppyMediaCatalog/1.0 (https://github.com)' } });
-  if (!res.ok) throw new Error(`MusicBrainz HTTP ${res.status}`);
-  return await res.json();
+const mbResponseCache = new Map();
+function mbFetchJson(url) {
+  if (mbResponseCache.has(url)) {
+    return Promise.resolve(mbResponseCache.get(url));
+  }
+  const task = async () => {
+    if (mbResponseCache.has(url)) return mbResponseCache.get(url);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const wait = Math.max(0, 1050 - (Date.now() - lastMbRequestAt));
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      const res = await tauriFetch(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...(typeof window !== 'undefined' && window.__TAURI_INTERNALS__ ? { 'User-Agent': 'GuppyMediaCatalog/1.0 ( guppy-catalog@localhost )' } : {})
+        }
+      });
+      lastMbRequestAt = Date.now();
+      if (res.status === 503 || res.status === 429) {
+        await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+        continue;
+      }
+      if (!res.ok) throw new Error(`MusicBrainz HTTP ${res.status}`);
+      const json = await res.json();
+      mbResponseCache.set(url, json);
+      return json;
+    }
+    throw new Error('MusicBrainz rate limit (HTTP 503) — try again in a moment');
+  };
+  const run = mbQueue.then(task, task);
+  mbQueue = run.catch(() => {});
+  return run;
 }
 
 export async function searchMusicBrainz(title, year = '', artist = '', limit = 8) {
   const cleanTitle = String(title || '').trim(), cleanArtist = String(artist || '').trim(), cleanYear = String(year || '').trim();
   if (!cleanTitle && !cleanArtist) return [];
-  const clauses = [];
-  if (cleanTitle) clauses.push(`releasegroup:"${cleanTitle.replace(/"/g, '')}"`);
-  if (cleanArtist) clauses.push(`artist:"${cleanArtist.replace(/"/g, '')}"`);
-  if (/^(?:19|20)\d{2}$/.test(cleanYear)) clauses.push(`firstreleasedate:${cleanYear}*`);
-  const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/`);
-  u.searchParams.set('query', clauses.join(' AND '));
-  u.searchParams.set('limit', String(limit));
-  u.searchParams.set('fmt', 'json');
-  const data = await mbFetchJson(u.toString());
-  return (data?.['release-groups'] || []).map(rg => {
+  const escLucene = (s) => String(s || '').replace(/([+\-!(){}\[\]^"~*?:\\/])/g, '\\$1').trim();
+  const buildQuery = (withArtist) => {
+    const clauses = [];
+    if (cleanTitle) clauses.push(`releasegroup:(${escLucene(cleanTitle)})`);
+    if (withArtist && cleanArtist) clauses.push(`artist:(${escLucene(cleanArtist)})`);
+    return clauses.join(' AND ');
+  };
+  const runQuery = async (qStr) => {
+    const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/`);
+    u.searchParams.set('query', qStr);
+    u.searchParams.set('limit', String(Math.max(limit, 12)));
+    u.searchParams.set('fmt', 'json');
+    const data = await mbFetchJson(u.toString());
+    return Array.isArray(data?.['release-groups']) ? data['release-groups'] : [];
+  };
+  let groups = await runQuery(buildQuery(true));
+  if (groups.length === 0 && cleanTitle && cleanArtist) {
+    groups = await runQuery(buildQuery(false));
+  }
+  const mapped = groups.map(rg => {
     const mbid = String(rg.id || '').toLowerCase();
     const artistName = (rg['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim();
     const relYear = String(rg['first-release-date'] || '').slice(0, 4);
     const genres = [rg['primary-type'] || '', ...(rg['secondary-types'] || []), ...(rg.tags || []).slice(0, 6).map(t => t.name)].filter(Boolean).join(', ');
     return {
-      id: mbid, mbid, media_type: 'audio', title: rg.title || cleanTitle, year: relYear || cleanYear,
+      id: mbid, mbid, media_type: 'audio', title: rg.title || cleanTitle, year: relYear || '',
       director: artistName || cleanArtist, genres,
-      tmdb_keywords: (rg.tags || []).slice(0, 10).map(t => t.name).filter(Boolean).join(', '),
+      tmdb_keywords: [...new Set([...(rg.genres || []).map(g => g.name), ...(rg.tags || []).slice(0, 10).map(t => t.name)].filter(t => t && !/^(album|ep|single)$/i.test(t.trim())))].join(', '),
+      releases: Array.isArray(rg.releases) ? rg.releases : [],
       poster_url: mbid ? `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500` : '',
-      overview: [rg['primary-type'], ...(rg['secondary-types'] || [])].filter(Boolean).join(' · ')
+      overview: ''
     };
   });
+  if (/^(?:19|20)\d{2}$/.test(cleanYear)) {
+    mapped.sort((a, b) => (a.year === cleanYear ? 0 : 1) - (b.year === cleanYear ? 0 : 1));
+  }
+  return mapped.slice(0, limit);
+}
+
+const artistDiscogCache = new Map();
+
+export async function fetchArtistDiscography(artistName, limit = 300) {
+  const cleanArtist = String(artistName || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanArtist) return [];
+  const cacheKey = cleanArtist.toLowerCase();
+  if (artistDiscogCache.has(cacheKey)) return artistDiscogCache.get(cacheKey).slice(0, limit);
+  const escLucene = (s) => String(s || '').replace(/([+\-!(){}\[\]^"~*?:\\/])/g, '\\$1').trim();
+  const byKey = new Map();
+  const addGroups = (groups = [], fallbackArtist = cleanArtist, defaultRole = '', sourceKind = 'main') => {
+    for (const rg of groups) {
+      const mbid = String(rg?.id || '').toLowerCase(), title = String(rg?.title || '').trim();
+      if (!title) continue;
+      const relDate = String(rg['first-release-date'] || ''), relYear = relDate.slice(0, 4);
+      const key = mbid || `${title.toLowerCase()}|${relYear}`;
+      const secTypes = Array.isArray(rg['secondary-types']) ? rg['secondary-types'] : [];
+      const isComp = secTypes.some(t => /^compilation$/i.test(String(t || '').trim()));
+      const category = isComp ? 'compilation' : (sourceKind === 'session' ? 'session' : 'main');
+      const creditArtist = (rg['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim();
+      const artistLabel = creditArtist || fallbackArtist || cleanArtist;
+      const role = String(rg._role || defaultRole || '').trim();
+      const existing = byKey.get(key);
+      if (existing) {
+        if (role && !existing.role) existing.role = role;
+        if (creditArtist && existing.director === cleanArtist && creditArtist !== cleanArtist) existing.director = creditArtist;
+        if (existing.record_category === 'session' && category !== 'session') existing.record_category = category;
+        continue;
+      }
+      const genres = [rg['primary-type'] || '', ...secTypes, ...(rg.tags || []).slice(0, 6).map(t => t.name)].filter(Boolean).join(', ');
+      byKey.set(key, {
+        id: mbid || key, mbid, media_type: 'audio', record_category: category, title, year: relYear || '',
+        release_date: relDate || (relYear ? `${relYear}-01-01` : ''),
+        director: artistLabel, role, genres,
+        tmdb_keywords: [...new Set([...(rg.genres || []).map(g => g.name), ...(rg.tags || []).slice(0, 10).map(t => t.name)].filter(t => t && !/^(album|ep|single)$/i.test(t.trim())))].join(', '),
+        releases: Array.isArray(rg.releases) ? rg.releases : [],
+        poster_url: mbid ? `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500` : '', overview: ''
+      });
+    }
+  };
+  const fetchArtistRgs = async (arid, max = 100) => {
+    const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group`, typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://musicbrainz.org');
+    u.searchParams.set('artist', arid); u.searchParams.set('type', 'album|ep'); u.searchParams.set('limit', String(max)); u.searchParams.set('fmt', 'json');
+    const d = await mbFetchJson(u.toString());
+    return d?.['release-groups'] || [];
+  };
+  try {
+    const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/artist/`, typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://musicbrainz.org');
+    const nameTokens = cleanArtist.split(/\s+/).filter(Boolean).map(t => `artist:${escLucene(t)}`).join(' AND ');
+    u.searchParams.set('query', nameTokens ? `artist:"${cleanArtist.replace(/"/g, '')}" OR (${nameTokens})` : `artist:"${cleanArtist.replace(/"/g, '')}"`);
+    u.searchParams.set('limit', '5'); u.searchParams.set('fmt', 'json');
+    const aData = await mbFetchJson(u.toString()), artists = aData?.artists || [], needle = cleanArtist.toLowerCase();
+    const hit = artists.find(a => String(a.name || '').trim().toLowerCase() === needle) || artists.find(a => (a.aliases || []).some(al => String(al.name || '').trim().toLowerCase() === needle)) || null;
+    if (hit?.id) {
+      addGroups(await fetchArtistRgs(hit.id, 100), hit.name || cleanArtist, '', 'main');
+      const relUrl = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/artist/${hit.id}`, typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://musicbrainz.org');
+      relUrl.searchParams.set('inc', 'artist-rels+release-group-rels'); relUrl.searchParams.set('fmt', 'json');
+      const fullArtist = await mbFetchJson(relUrl.toString()).catch(() => null), rels = fullArtist?.relations || [];
+      const bandMap = new Map();
+      for (const r of rels) {
+        if (r.type === 'member of band' && r.direction === 'forward' && r.artist?.id) {
+          const prev = bandMap.get(r.artist.id);
+          bandMap.set(r.artist.id, { id: r.artist.id, name: r.artist.name || prev?.name || '', attrs: [...new Set([...(prev?.attrs || []), ...(r.attributes || []).filter(Boolean)])] });
+        }
+      }
+      for (const band of bandMap.values()) {
+        addGroups(await fetchArtistRgs(band.id, 100).catch(() => []), band.name, band.attrs.join(', '), 'main');
+      }
+      for (const r of rels) {
+        const rg = r['release-group'];
+        if (rg && /^(album|ep)$/i.test(rg['primary-type'] || '')) {
+          const roleText = (r.attributes || []).join(', ') || (r.type && r.type !== 'artist' ? r.type : '');
+          addGroups([{ ...rg, _role: roleText }], '', roleText, 'session');
+        }
+      }
+      const recUrl = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/recording`, typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://musicbrainz.org');
+      recUrl.searchParams.set('artist', hit.id); recUrl.searchParams.set('inc', 'release-groups+artist-rels'); recUrl.searchParams.set('limit', '100'); recUrl.searchParams.set('fmt', 'json');
+      const recData = await mbFetchJson(recUrl.toString()).catch(() => null);
+      for (const rec of (recData?.recordings || [])) {
+        const sessionRoles = [...new Set((rec.relations || []).filter(r => r.artist?.id === hit.id).flatMap(r => (r.attributes?.length ? r.attributes : (r.type ? [r.type] : []))))].join(', ');
+        addGroups((rec['release-groups'] || []).filter(rg => /^(album|ep)$/i.test(rg['primary-type'] || '')), '', sessionRoles, 'session');
+      }
+    }
+  } catch (_) {}
+  if (byKey.size === 0) {
+    try {
+      const fb = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/`, typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://musicbrainz.org');
+      fb.searchParams.set('query', `artist:"${cleanArtist.replace(/"/g, '')}" AND (primarytype:album OR primarytype:ep)`);
+      fb.searchParams.set('limit', '100'); fb.searchParams.set('fmt', 'json');
+      addGroups((await mbFetchJson(fb.toString()))?.['release-groups'] || [], cleanArtist, '', 'main');
+    } catch (_) {}
+  }
+  const finalResults = [...byKey.values()].sort((a, b) => String(b.release_date || b.year || '0000').localeCompare(String(a.release_date || a.year || '0000')));
+  if (finalResults.length > 0) artistDiscogCache.set(cacheKey, finalResults);
+  return finalResults.slice(0, limit);
+}
+
+const enrichedRecordCache = new Map();
+
+export async function fetchAlbumWikipediaSummary(title, artist = '') {
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return '';
+  const cleanArtist = String(artist || '').split(',')[0].trim();
+  const wikiHost = ['en', 'wikipedia', 'org'].join('.');
+  const apiUrl = `https://${wikiHost}/${['w', 'api.php'].join('/')}`;
+  const getJson = async (urlObj) => {
+    for (const fn of [
+      (u) => tauriFetch(u, { method: 'GET', headers: { Accept: 'application/json' } }),
+      (u) => (typeof window !== 'undefined' && typeof window.fetch === 'function') ? window.fetch(u, { method: 'GET', headers: { Accept: 'application/json' } }) : Promise.reject()
+    ]) {
+      try {
+        const r = await fn(urlObj.toString());
+        if (r && r.ok) return await r.json();
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  const fetchExtract = async (pageTitle) => {
+    const u = new URL(apiUrl);
+    u.searchParams.set('action', 'query');
+    u.searchParams.set('prop', 'extracts');
+    u.searchParams.set('exintro', '1');
+    u.searchParams.set('explaintext', '1');
+    u.searchParams.set('redirects', '1');
+    u.searchParams.set('titles', pageTitle);
+    u.searchParams.set('format', 'json');
+    u.searchParams.set('origin', '*');
+    const d = await getJson(u);
+    const page = Object.values(d?.query?.pages || {}).find(p => p && !p.missing && p.extract);
+    const ex = String(page?.extract || '').replace(/\s+/g, ' ').trim();
+    return (!ex || /may refer to:/i.test(ex.slice(0, 140))) ? '' : ex;
+  };
+
+  for (const pt of [...new Set([`${cleanTitle} (album)`, cleanTitle])]) {
+    const ex = await fetchExtract(pt);
+    if (!ex) continue;
+    if (pt === cleanTitle && !/album|record|ep|soundtrack|mixtape|band|singer|musician/i.test(ex.slice(0, 320))) continue;
+    return ex;
+  }
+
+  const su = new URL(apiUrl);
+  su.searchParams.set('action', 'query');
+  su.searchParams.set('list', 'search');
+  const safeTitle = cleanTitle.replace(/"/g, '');
+  const safeArtist = cleanArtist.replace(/"/g, '');
+  su.searchParams.set('srsearch', safeArtist ? `"${safeTitle}" "${safeArtist}" album` : `"${safeTitle}" album`);
+  su.searchParams.set('srlimit', '4');
+  su.searchParams.set('format', 'json');
+  su.searchParams.set('origin', '*');
+  const sd = await getJson(su);
+  for (const hit of (sd?.query?.search || [])) {
+    if (!hit?.title) continue;
+    const ex = await fetchExtract(hit.title);
+    if (ex) return ex;
+  }
+  return '';
+}
+
+export function computeRecordRuntimeMinutes(tracks = []) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return '';
+  let totalSec = 0;
+  for (const t of tracks) {
+    const parts = String(t?.runtime || '').split(':').map(Number);
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      totalSec += parts[0] * 60 + parts[1];
+    } else if (parts.length === 3 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && Number.isFinite(parts[2])) {
+      totalSec += parts[0] * 3600 + parts[1] * 60 + parts[2];
+    }
+  }
+  return totalSec > 0 ? String(Math.max(1, Math.round(totalSec / 60))) : '';
 }
 
 export async function fetchEnrichedRecord(record) {
   const mbid = String(record?.mbid || record?.id || '').trim().toLowerCase();
   if (!mbid) return record;
+  const cacheKey = `${mbid}::${Number(record?.trackCount) || 0}::${String(record?.edition || '').toLowerCase()}`;
+  if (enrichedRecordCache.has(cacheKey)) {
+    return { ...record, ...enrichedRecordCache.get(cacheKey) };
+  }
   try {
-    const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/${mbid}`);
-    u.searchParams.set('inc', 'artists+releases+tags+genres');
-    u.searchParams.set('fmt', 'json');
-    const rg = await mbFetchJson(u.toString());
-    const artistName = (rg['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim() || record.director || '';
-    const relYear = String(rg['first-release-date'] || '').slice(0, 4) || record.year || '';
-    const genres = [...new Set([rg['primary-type'] || '', ...(rg['secondary-types'] || []), ...(rg.genres || []).map(g => g.name), ...(rg.tags || []).slice(0, 8).map(t => t.name)].filter(Boolean))].join(', ');
-    const releases = (rg.releases || []).slice().sort((a, b) => String(a.date || '9999').localeCompare(String(b.date || '9999')));
+    const wikiPromise = fetchAlbumWikipediaSummary(record.title || '', record.director || '');
+    let rg = null;
+    if (!Array.isArray(record.releases) || record.releases.length === 0 || !record.releases.some(r => Array.isArray(r.media) && r.media.length > 0)) {
+      const u = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release-group/${mbid}`);
+      u.searchParams.set('inc', 'artists+releases+tags+genres');
+      u.searchParams.set('fmt', 'json');
+      rg = await mbFetchJson(u.toString());
+    }
+    const artistName = (rg?.['artist-credit'] || []).map(ac => ac.name || ac.artist?.name || '').join(', ').trim() || record.director || '';
+    const origYear = String(rg?.['first-release-date'] || '').slice(0, 4) || record.year || '';
+    const genres = rg
+      ? [...new Set([...(rg.genres || []).map(g => g.name), ...(rg.tags || []).map(t => t.name)].filter(n => n && !/^(album|ep|single|seen live)$/i.test(n.trim())).slice(0, 3))].join(', ')
+      : (record.genres || '');
+    const targetCount = Number(record.trackCount) || 0;
+    const edHint = String(record.edition || '').toLowerCase();
+    const rawReleases = rg?.releases || record.releases || [];
+    const releases = rawReleases.slice().sort((a, b) => {
+      const aTracks = (a.media || []).reduce((s, m) => s + (Number(m['track-count']) || 0), 0);
+      const bTracks = (b.media || []).reduce((s, m) => s + (Number(m['track-count']) || 0), 0);
+      if (targetCount > 0) {
+        const aDiff = aTracks > 0 ? Math.abs(aTracks - targetCount) : 999;
+        const bDiff = bTracks > 0 ? Math.abs(bTracks - targetCount) : 999;
+        if (aDiff !== bDiff) return aDiff - bDiff;
+      }
+      if (edHint) {
+        const aMatch = String(a.disambiguation || '').toLowerCase().includes(edHint) ? 0 : 1;
+        const bMatch = String(b.disambiguation || '').toLowerCase().includes(edHint) ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+      }
+      const aOff = String(a.status || '').toLowerCase() === 'official' ? 0 : 1;
+      const bOff = String(b.status || '').toLowerCase() === 'official' ? 0 : 1;
+      if (aOff !== bOff) return aOff - bOff;
+      const aScore = (a.barcode ? 0 : 2) + (a.country === 'US' || a.country === 'GB' ? 0 : 1);
+      const bScore = (b.barcode ? 0 : 2) + (b.country === 'US' || b.country === 'GB' ? 0 : 1);
+      if (aScore !== bScore) return aScore - bScore;
+      return String(a.date || '9999').localeCompare(String(b.date || '9999'));
+    });
+    const chosen = releases.at(0);
+    const chosenYear = String(chosen?.date || '').slice(0, 4) || record.edition_year || origYear;
+    const chosenEdition = [record.edition, chosen?.disambiguation].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i).join(' · ');
     let tracks = [];
-    if (releases?.id) {
-      const ru = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release/${releases.id}`);
-      ru.searchParams.set('inc', 'recordings'); ru.searchParams.set('fmt', 'json');
+    let recordLabel = record.countries || '';
+    const creditRoleMap = new Map();
+    if (chosen?.id) {
+      const ru = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release/${chosen.id}`);
+      ru.searchParams.set('inc', 'recordings+labels+artist-rels+recording-level-rels'); ru.searchParams.set('fmt', 'json');
       const rd = await mbFetchJson(ru.toString()).catch(() => null);
+      const labels = [...new Set((rd?.['label-info'] || []).map(li => li?.label?.name).filter(n => n && !/^\[no label\]$/i.test(n)))];
+      if (labels.length > 0) recordLabel = labels.join(', ');
+      if (!recordLabel && releases.length > 1) {
+        for (const altRel of releases.slice(1, 4)) {
+          if (!altRel?.id) continue;
+          const aru = new URL(`${GUPPY_CONFIG.musicbrainzApiBase}/release/${altRel.id}`);
+          aru.searchParams.set('inc', 'labels+artist-rels+recording-level-rels');
+          aru.searchParams.set('fmt', 'json');
+          const ard = await mbFetchJson(aru.toString()).catch(() => null);
+          const altLabels = [...new Set((ard?.['label-info'] || []).map(li => li?.label?.name).filter(n => n && !/^\[no label\]$/i.test(n)))];
+          if (altLabels.length > 0) {
+            recordLabel = altLabels.join(', ');
+            for (const rel of (ard?.relations || [])) addCredit(rel);
+            for (const m of (ard?.media || [])) {
+              for (const tr of (m.tracks || [])) {
+                for (const rel of (tr?.recording?.relations || [])) addCredit(rel);
+              }
+            }
+            break;
+          }
+        }
+      }
+      const addCredit = (rel) => {
+        const personName = rel?.artist?.name || '';
+        if (!personName) return;
+        const attrs = Array.isArray(rel.attributes) && rel.attributes.length > 0 ? rel.attributes.join(', ') : '';
+        const role = attrs || rel.type || '';
+        if (!creditRoleMap.has(personName)) creditRoleMap.set(personName, new Set());
+        if (role) creditRoleMap.get(personName).add(role);
+      };
+      for (const rel of (rd?.relations || [])) addCredit(rel);
       let idx = 0;
       for (const m of (rd?.media || [])) {
         for (const tr of (m.tracks || [])) {
           idx += 1;
+          for (const rel of (tr?.recording?.relations || [])) addCredit(rel);
           const ms = Number(tr.length) || 0;
           tracks.push({ episode_number: idx, season_number: Number(m.position) || 1, name: tr.title || `Track ${idx}`, runtime: ms ? `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}` : '', file_name: '', watch_status: '' });
         }
       }
     }
-    return { ...record, mbid, media_type: 'audio', title: rg.title || record.title || '', year: relYear, director: artistName, genres, tmdb_keywords: (rg.tags || []).slice(0, 12).map(t => t.name).filter(Boolean).join(', '), poster_url: `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500`, episodes: tracks };
+    const wikiSummary = (await wikiPromise) || (rg?.title && rg.title !== record.title ? await fetchAlbumWikipediaSummary(rg.title, artistName) : '');
+    const editionNote = chosenYear && origYear && chosenYear !== origYear
+      ? `Original: ${origYear} · Edition: ${chosenYear}${chosenEdition ? ` (${chosenEdition})` : ''}`
+      : (chosenEdition ? `Edition: ${chosenEdition}` : '');
+    const cleanPrev = /^Album(?:\s*·\s*Original:\s*\d{4})?$/i.test(String(record.overview || '').trim()) ? '' : String(record.overview || '').trim();
+    const finalOverview = [wikiSummary || cleanPrev, editionNote].filter(Boolean).join(' — ');
+    const totalRuntime = computeRecordRuntimeMinutes(tracks) || record.runtime || '';
+    const result = {
+      ...record,
+      mbid,
+      media_type: 'audio',
+      title: rg?.title || record.title || '',
+      year: origYear,
+      edition_year: chosenYear,
+      edition: chosenEdition,
+      director: artistName,
+      genres,
+      tmdb_keywords: rg ? [...new Set([...(rg.genres || []).map(g => g.name), ...(rg.tags || []).slice(0, 12).map(t => t.name)].filter(t => t && !/^(album|ep|single)$/i.test(t.trim())))].join(', ') : (record.tmdb_keywords || ''),
+      poster_url: `${GUPPY_CONFIG.coverArtArchiveBase}/release-group/${mbid}/front-500`,
+      runtime: totalRuntime,
+      countries: recordLabel,
+      detail_json: creditRoleMap.size > 0
+        ? JSON.stringify({ fullCrew: [...creditRoleMap.entries()].map(([name, roles]) => ({ id: null, name, job: [...roles].join(', ') })) })
+        : (record.detail_json || ''),
+      overview: finalOverview,
+      episodes: tracks
+    };
+    enrichedRecordCache.set(cacheKey, result);
+    return result;
   } catch (_) { return { ...record, mbid, media_type: 'audio' }; }
+}
+
+export function buildTrackFileName({ discNumber = 1, multiDisc = false, trackNumber = 1, title = '', ext = '' }) {
+  const safeTitle = stripDecorativeSymbols(title)
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim() || `Track ${trackNumber}`;
+  const tPad = String(Number(trackNumber) || 1).padStart(2, '0');
+  const prefix = multiDisc ? `${Number(discNumber) || 1}-${tPad}` : tPad;
+  const cleanExt = ext ? (ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`) : '';
+  return `${prefix} - ${safeTitle}${cleanExt}`;
+}
+
+export async function inferAudioFolder(fullPath, folderName) {
+  const audioFiles = [];
+  const entries = await readDir(fullPath).catch(() => []);
+  for (const e of entries) {
+    if (!e?.name || e.name.startsWith('.')) continue;
+    if (e.isFile) {
+      const ext = e.name.split('.').pop()?.toLowerCase() || '';
+      if (AUDIO_EXTS.has(ext)) audioFiles.push({ name: e.name });
+    } else if (e.isDirectory && /^(?:disc|cd|disk)\s*\d+/i.test(e.name.trim())) {
+      const subEntries = await readDir(`${fullPath}/${e.name}`).catch(() => []);
+      for (const se of subEntries) {
+        if (se?.isFile && !se.name.startsWith('.')) {
+          const ext = se.name.split('.').pop()?.toLowerCase() || '';
+          if (AUDIO_EXTS.has(ext)) audioFiles.push({ name: `${e.name}/${se.name}` });
+        }
+      }
+    }
+  }
+  audioFiles.sort((a, b) => a.name.localeCompare(b.name));
+  const parsed = parseAudioFolderName(folderName, audioFiles.map(f => f.name));
+  return { ...parsed, files: audioFiles };
 }
 
 export async function saveRecordToLibrary(item, entry) {
   const db = await initDb();
-  const enriched = entry.mbid ? await fetchEnrichedRecord(entry) : entry;
+  const enriched = (entry.mbid && (!Array.isArray(entry.episodes) || entry.episodes.length === 0)) ? await fetchEnrichedRecord(entry) : entry;
   const folderName = buildRecordFolderName({ year: enriched.year, artist: enriched.director, title: enriched.title, quality: enriched.quality, mbid: enriched.mbid });
   await mkdir(RECORDS_ROOT, { recursive: true }).catch(() => {});
   const destFolder = `${RECORDS_ROOT}/${folderName}`;
   if (item?.sourcePath && item.sourcePath !== destFolder) await rename(item.sourcePath, destFolder);
   else await mkdir(destFolder, { recursive: true }).catch(() => {});
+
   const diskFiles = (item?.files || []).map(f => f.name);
   let tracks = Array.isArray(enriched.episodes) && enriched.episodes.length > 0
     ? enriched.episodes.map((t, idx) => ({ ...t, file_name: diskFiles[idx] || t.file_name || '' }))
-    : diskFiles.map((fn, idx) => ({ episode_number: idx + 1, season_number: 1, name: fn.replace(/^.*\//, '').replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, ''), runtime: '', file_name: fn, watch_status: '' }));
+    : diskFiles.map((fn, idx) => ({
+        episode_number: idx + 1,
+        season_number: 1,
+        name: stripDecorativeSymbols(fn.replace(/^.*\//, '').replace(/\.[^.]+$/, '').replace(/^\d+[\s._-]+/, '')),
+        runtime: '',
+        file_name: fn,
+        watch_status: ''
+      }));
+
+  const multiDisc = tracks.some(t => Number(t.season_number) > 1);
+  for (let idx = 0; idx < tracks.length; idx++) {
+    const tr = tracks.at(idx);
+    const oldRel = tr?.file_name || diskFiles.at(idx) || '';
+    if (!oldRel) continue;
+    const dotIdx = oldRel.lastIndexOf('.');
+    const ext = dotIdx >= 0 ? oldRel.slice(dotIdx) : '';
+    const newName = buildTrackFileName({
+      discNumber: tr.season_number || 1,
+      multiDisc,
+      trackNumber: tr.episode_number || idx + 1,
+      title: tr.name,
+      ext
+    });
+    if (oldRel !== newName) {
+      await rename(`${destFolder}/${oldRel}`, `${destFolder}/${newName}`).catch(() => {});
+    }
+    tracks[idx] = { ...tr, file_name: newName };
+  }
+
+  await db.execute("ALTER TABLE wishlist_videos ADD COLUMN mbid TEXT DEFAULT ''").catch(() => {});
+  await db.execute("ALTER TABLE wishlist_videos ADD COLUMN collected_at TEXT DEFAULT ''").catch(() => {});
+  await db.execute("ALTER TABLE wishlist_videos ADD COLUMN tmdb_keywords TEXT DEFAULT ''").catch(() => {});
+  const recRuntime = computeRecordRuntimeMinutes(tracks) || String(enriched.runtime || '');
   const nowStr = new Date().toISOString().slice(0, 19).replace('T', ' ');
   await db.execute(
-    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, mbid, poster_url, director, overview, status, tags, clips, watch_status, media_type, episodes_json, genres, tmdb_keywords, collected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'owned', ?, '', ?, 'audio', ?, ?, ?, ?)`,
-    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', enriched.watch_status || '', JSON.stringify(tracks), enriched.genres || '', enriched.tmdb_keywords || '', nowStr]
+    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, imdb_id, mbid, poster_url, director, cast_list, overview, status, tags, clips, runtime, countries, watch_status, media_type, episodes_json, genres, tmdb_keywords, collected_at) VALUES (?, ?, ?, ?, '', ?, ?, ?, '', ?, 'owned', ?, '', ?, ?, ?, 'audio', ?, ?, ?, ?)`,
+    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', recRuntime, enriched.countries || '', enriched.watch_status || '', JSON.stringify(tracks), enriched.genres || '', enriched.tmdb_keywords || '', nowStr]
   );
   try { await writeJellyfinSidecars(destFolder, { ...enriched, media_type: 'audio', folder_name: folderName }); } catch (_) {}
-  return await logActivity('Added Record', `${enriched.director ? enriched.director + ' - ' : ''}${enriched.title}`, enriched.year ? String(enriched.year) : '');
+  return await logActivity('Added Record', enriched.title || '', [enriched.director, enriched.year].filter(Boolean).join(' · '));
 }
 
 export async function saveWantedRecord(record) {
   const db = await initDb();
-  const enriched = record.mbid ? await fetchEnrichedRecord(record) : record;
+  const enriched = (record.mbid && (!Array.isArray(record.episodes) || record.episodes.length === 0)) ? await fetchEnrichedRecord(record) : record;
   const folderName = buildRecordFolderName({ year: enriched.year, artist: enriched.director, title: enriched.title, quality: enriched.quality, mbid: enriched.mbid });
+  await db.execute("ALTER TABLE wishlist_videos ADD COLUMN mbid TEXT DEFAULT ''").catch(() => {});
+  await db.execute("ALTER TABLE wishlist_videos ADD COLUMN tmdb_keywords TEXT DEFAULT ''").catch(() => {});
+  const wantedRuntime = computeRecordRuntimeMinutes(enriched.episodes) || String(enriched.runtime || '');
   await db.execute(
-    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, mbid, poster_url, director, overview, status, tags, clips, watch_status, media_type, episodes_json, genres, tmdb_keywords) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'wanted', ?, '', '', 'audio', ?, ?, ?)`,
-    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', JSON.stringify(enriched.episodes || []), enriched.genres || '', enriched.tmdb_keywords || '']
+    `INSERT OR REPLACE INTO wishlist_videos (folder_name, title, year, quality, imdb_id, mbid, poster_url, director, cast_list, overview, status, tags, clips, runtime, countries, watch_status, media_type, episodes_json, genres, tmdb_keywords) VALUES (?, ?, ?, ?, '', ?, ?, ?, '', ?, 'wanted', ?, '', ?, '', '', 'audio', ?, ?, ?)`,
+    [folderName, enriched.title || '', Number(enriched.year) || 0, enriched.quality || '', enriched.mbid || '', enriched.poster_url || '', enriched.director || '', enriched.overview || '', enriched.tags || 'record', wantedRuntime, JSON.stringify(enriched.episodes || []), enriched.genres || '', enriched.tmdb_keywords || '']
   );
-  return await logActivity('Added Wanted Record', `${enriched.director ? enriched.director + ' - ' : ''}${enriched.title}`, enriched.year ? String(enriched.year) : '');
+  const createdRows = await db.select(`SELECT * FROM wishlist_videos WHERE folder_name = ?`, [folderName]);
+  const created = createdRows.at(0);
+  const undoPayload = created ? { type: 'delete-created-entry', entry_id: created.id, folder_name: folderName, expectedEntry: created } : null;
+  return await logActivity('Added Wanted Record', enriched.title || '', [enriched.director, enriched.year].filter(Boolean).join(' · '), undoPayload);
 }

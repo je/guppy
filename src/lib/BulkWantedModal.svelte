@@ -1,5 +1,5 @@
 <script>
-  import { parseBulkLines, findTmdbByImdbId, searchTmdb, searchTmdbTv, saveWantedMovie, saveWantedTvSeason } from '$lib/guppyStore.js';
+  import { parseBulkLines, findTmdbByImdbId, searchTmdb, searchTmdbTv, searchMusicBrainz, saveWantedMovie, saveWantedTvSeason, saveWantedRecord } from '$lib/guppyStore.js';
 
   export let databaseEntries = [];
   export let diskFolders = [];
@@ -27,6 +27,9 @@
         (Number(d.tmdb_id) === Number(match.id) || (d.title || '').toLowerCase().trim() === mTitle)
       ) || null;
     }
+    if (match.media_type === 'audio') {
+      return databaseEntries.find(d => d.media_type === 'audio' && ((match.mbid && d.mbid === match.mbid) || ((d.title || '').toLowerCase().trim() === mTitle && (!match.director || (d.director || '').toLowerCase().trim() === match.director.toLowerCase().trim())))) || null;
+    }
     const mYear = String(match.year || match.release_date?.slice(0, 4) || '');
     return databaseEntries.find(d => {
       if ((d.media_type || 'movie') !== 'movie') return false;
@@ -40,7 +43,11 @@
     const rawLines = (text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     return rawLines.map((rawLine, idx) => {
       const pipeIdx = rawLine.indexOf('|');
-      const moviePart = pipeIdx >= 0 ? rawLine.slice(0, pipeIdx).trim() : rawLine;
+      let moviePart = pipeIdx >= 0 ? rawLine.slice(0, pipeIdx).trim() : rawLine;
+      let bracketDirector = '';
+      moviePart = moviePart.replace(/\[([^\]]+)\]/g, (_, inner) => { if (!bracketDirector) bracketDirector = inner.trim(); return ' '; }).replace(/\s+/g, ' ').trim();
+      let yearFrom = '', yearTo = '';
+      moviePart = moviePart.replace(/\(\s*((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\s*\)/g, (_, a, b) => { yearFrom = a; yearTo = b; return ' '; }).replace(/\s+/g, ' ').trim();
       const tagsPart = pipeIdx >= 0 ? rawLine.slice(pipeIdx + 1).trim() : '';
 
       const seasonMatch = moviePart.match(/(?:^|\s|[-–:])(?:season|s)\s*0*(\d{1,2})\b/i)
@@ -79,8 +86,16 @@
         draftDirector: base.director || '',
         key: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
         raw: rawLine,
-        isTv: defaultMediaType === 'tv' ? true : (defaultMediaType === 'movie' ? false : hasSeasonKeyword),
-        seasonNumber: seasonNumber || (defaultMediaType === 'tv' ? 1 : null),
+        title: base.title || '',
+        year: yearFrom || base.year || '',
+        yearTo,
+        director: bracketDirector || base.director || '',
+        draftTitle: base.title || '',
+        draftYear: yearFrom && yearTo ? `${yearFrom}-${yearTo}` : (yearFrom || base.year || ''),
+        draftDirector: bracketDirector || base.director || '',
+        mediaType: defaultMediaType === 'audio' ? 'audio' : defaultMediaType === 'tv' ? 'tv' : defaultMediaType === 'movie' ? 'movie' : (hasSeasonKeyword ? 'tv' : 'movie'),
+        isTv: defaultMediaType === 'tv' || (defaultMediaType === 'auto' && hasSeasonKeyword),
+        seasonNumber: seasonNumber || ((defaultMediaType === 'tv' || (defaultMediaType === 'auto' && hasSeasonKeyword)) ? 1 : null),
         tags: tagsPart,
         watch_status: defaultWatch,
         refining: false,
@@ -138,9 +153,15 @@
       const normalizedImdb = /^tt/i.test(row.imdbId) ? row.imdbId : `tt${row.imdbId}`;
       return await findTmdbByImdbId(normalizedImdb);
     }
-    if (row.isTv) {
-      const tvRes = await searchTmdbTv(qTitle, qYear, { includeSeasonDetails: false });
-      return rankMatches(qTitle, tvRes.map(s => ({ ...s, season_number: row.seasonNumber || 1 })));
+    const rangeM = qYear.match(/^((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})$/);
+    const yLo = rangeM ? Math.min(+rangeM[1], +rangeM[2]) : (row.yearTo ? Math.min(+qYear, +row.yearTo) : null);
+    const yHi = rangeM ? Math.max(+rangeM[1], +rangeM[2]) : (row.yearTo ? Math.max(+qYear, +row.yearTo) : null);
+    const apiYear = yLo !== null ? '' : qYear;
+    const byRange = (list) => yLo === null ? list : list.filter(m => { const y = Number(String(m.year || m.release_date || '').slice(0, 4)); return y >= yLo && y <= yHi; });
+    if (row.mediaType === 'audio') return rankMatches(qTitle, byRange(await searchMusicBrainz(qTitle, apiYear, qDir, 8)));
+    if (row.isTv || row.mediaType === 'tv') {
+      const tvRes = await searchTmdbTv(qTitle, apiYear, { includeSeasonDetails: false });
+      return rankMatches(qTitle, byRange(tvRes).map(s => ({ ...s, season_number: row.seasonNumber || 1 })));
     }
 
     const movieRes = await searchTmdb(qTitle, qYear, qDir, 8, { includeEnrichment: false });
@@ -278,7 +299,9 @@
         return;
       }
 
-      if (row.selected.media_type === 'tv') {
+      if (row.selected.media_type === 'audio' || row.mediaType === 'audio') {
+        await saveWantedRecord({ ...row.selected, media_type: 'audio', quality: '', tags: row.tags || '', watch_status: row.watch_status || '' });
+      } else if (row.selected.media_type === 'tv') {
         await saveWantedTvSeason(row.selected, row.selected.season_number || row.seasonNumber || 1, {
           tags: row.tags || '',
           watch_status: row.watch_status || ''
@@ -341,14 +364,14 @@
   </div>
 
   <p class="hint">
-    Paste one movie or TV season per line using <code>Title (Year)</code> or <code>Title, Year, Director, IMDb ID</code> (wrap titles containing commas in quotes, e.g. <code>"Bell, Book, and Candle" (1958)</code>), with optional tags after <code>|</code>.
+    Paste one title per line using <code>Title (Year) [Director / Artist]</code> (or <code>Year-Year</code>), with optional tags after <code>|</code>.
   </p>
 
 
   <textarea
     rows="5"
-    placeholder="The 'Burbs (1989) | horror comedy, joe dante
-10 Rillington Place (1971) | true crime
+    placeholder="The 'Burbs (1989) [Joe Dante] | horror comedy
+Horses (1975) [Patti Smith] | art punk
 Better Call Saul Season 6 | drama"
     bind:value={rawText}
   ></textarea>
@@ -366,6 +389,10 @@ Better Call Saul Season 6 | drama"
         <button type="button" class:active={defaultMediaType === 'tv'} on:click={() => defaultMediaType = 'tv'}>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>
           <span>TV</span>
+        </button>
+        <button type="button" class:active={defaultMediaType === 'audio'} on:click={() => defaultMediaType = 'audio'}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>Record</span>
         </button>
       </div>
     <button class="btn-primary" disabled={running || !rawText.trim()} on:click={runBulkLookup}>
@@ -450,7 +477,7 @@ Better Call Saul Season 6 | drama"
               {#if sel}
                 <span>
                   {sel.title}{sel.season_number ? ` · Season ${sel.season_number}` : ''}
-                  <span class="mono g-st-ca0ed0">({sel.release_date?.slice(0, 4) || 'n.d.'})</span>
+                  <span class="mono g-st-ca0ed0">({sel.year || sel.release_date?.slice(0, 4) || 'n.d.'})</span>
                 </span>
               {:else}
                 <span>{row.title}{row.year ? ` (${row.year})` : ''}</span>
@@ -479,15 +506,13 @@ Better Call Saul Season 6 | drama"
                   type="button"
                   class="btn-secondary"
                   on:click={() => {
-                    rows[i] = {
-                      ...row,
-                      isTv: !row.isTv,
-                      seasonNumber: !row.isTv ? (row.seasonNumber || 1) : null
-                    };
+                    const curM = row.mediaType || (row.isTv ? 'tv' : 'movie');
+                    const nextM = curM === 'movie' ? 'tv' : curM === 'tv' ? 'audio' : 'movie';
+                    rows[i] = { ...row, mediaType: nextM, isTv: nextM === 'tv', seasonNumber: nextM === 'tv' ? (row.seasonNumber || 1) : null };
                   }}
                   title="Toggle Movie vs. TV Show"
                 >
-                  {row.isTv ? 'TV' : 'Movie'}
+                  {row.mediaType === 'audio' ? 'Record' : row.isTv ? 'TV' : 'Movie'}
                 </button>
                 <input
                   type="text"
@@ -521,7 +546,7 @@ Better Call Saul Season 6 | drama"
 
             {#if sel}
               <div class="match-detail">
-                {#if sel.director}<span>Dir. {sel.director}</span>{/if}
+                {#if sel.director}<span>{(sel.media_type === 'audio' || row.mediaType === 'audio') ? sel.director : `Dir. ${sel.director}`}</span>{/if}
                 {#if sel.director && sel.cast_list}<span> · </span>{/if}
                 {#if sel.cast_list}<span>{sel.cast_list}</span>{/if}
               </div>
